@@ -431,18 +431,25 @@ function initGlobe() {
   Globe.polygonSideColor(() => s.side);
   Globe.polygonStrokeColor(() => s.stroke);
 
-  // Override globe material and atmosphere to match `src/index.js` look
+  // --- 科技蓝发光风格材质 ---
   try {
     const globeMaterialOverride = Globe.globeMaterial();
-    globeMaterialOverride.color = new Color(0x3a228a);
-    globeMaterialOverride.emissive = new Color(0x220038);
-    globeMaterialOverride.emissiveIntensity = 0.1;
-    globeMaterialOverride.shininess = 0.7;
-    if (globeMaterialOverride.specular) globeMaterialOverride.specular = new Color(0x220038);
+    // 使用MeshPhysicalMaterial参数增强科技感
+    globeMaterialOverride.color = new Color(0x142a5c); // 深蓝主色
+    globeMaterialOverride.emissive = new Color(0x1e90ff); // 强蓝色发光
+    globeMaterialOverride.emissiveIntensity = 0.55; // 发光强度提升
+    globeMaterialOverride.metalness = 0.85; // 高金属度
+    globeMaterialOverride.roughness = 0.18; // 低粗糙度
+    globeMaterialOverride.clearcoat = 0.7; // 增加清漆层
+    globeMaterialOverride.clearcoatRoughness = 0.12;
+    globeMaterialOverride.transparent = true;
+    globeMaterialOverride.opacity = 0.75; // 半透明效果
+    // shininess/specular参数仅在MeshPhongMaterial有效，MeshPhysicalMaterial不需要
 
+    // 大气层参数：亮蓝色光晕，增强科技感
     Globe.showAtmosphere(true);
-    Globe.atmosphereColor("#3a228a");
-    Globe.atmosphereAltitude(0.25);
+    Globe.atmosphereColor("#4fc3f7"); // 亮蓝色
+    Globe.atmosphereAltitude(0.38); // 光晕更大
   } catch (e) {
     // ignore if globe material not accessible yet
   }
