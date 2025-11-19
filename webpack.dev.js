@@ -2,7 +2,7 @@ const path = require("path");
 
 module.exports = {
   mode: "development",
-  entry: ["./src/index.js"],
+  entry: ["./src/data_globe.js"],
   devtool: "inline-source-map",
   devServer: {
     contentBase: "./dist",
