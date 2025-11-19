@@ -1,5 +1,5 @@
 ﻿import ThreeGlobe from "three-globe";
-import { WebGLRenderer, Scene } from "three";
+import { WebGLRenderer, Scene, SphereGeometry, MeshBasicMaterial, Mesh, AdditiveBlending, Vector3, Group, BufferGeometry, LineSegments, LineBasicMaterial, BufferAttribute } from "three";
 import {
   PerspectiveCamera,
   AmbientLight,
@@ -8,6 +8,9 @@ import {
   Fog,
   PointLight,
 } from "three";
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { Raycaster, Vector2 } from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { createGlowMesh } from "three-glow-mesh";
@@ -16,7 +19,7 @@ import countries from "./files/ne_110m_admin_0_countries.geojson";
 import travelHistory from "./files/my-flights.json";
 import airportHistory from "./files/my-airports.json";
 
-let renderer, camera, scene, controls;
+let renderer, camera, scene, controls, composer, bloomPass;
 let Globe;
 let raycaster, mouseCoords, selectedFeature = null;
 let globeMesh = null;
@@ -36,7 +39,7 @@ let altitudeTransition = {
   isAnimating: false,
   startTime: 0,
   duration: 600, // 高度动画时间 600ms
-  fromAltitude: 0.02,
+  fromAltitude: 0.0,
   toAltitude: 0.06,
   targetFeature: null
 };
@@ -110,10 +113,143 @@ function init() {
   controls.zoomSpeed = 1;
   controls.autoRotate = false;
 
-  controls.minPolarAngle = Math.PI / 3.5;
-  controls.maxPolarAngle = Math.PI - Math.PI / 3;
+  // 取消极角限制，允许自由上下旋转
+  controls.minPolarAngle = 0;
+  controls.maxPolarAngle = Math.PI;
+
+  // Postprocessing: composer + bloom
+  composer = new EffectComposer(renderer);
+  const renderPass = new RenderPass(scene, camera);
+  composer.addPass(renderPass);
+  bloomPass = new UnrealBloomPass(new Vector3(window.innerWidth, window.innerHeight), 0.75, 0.45, 0.1);
+  bloomPass.threshold = 0.1; // raise threshold so only brightest parts bloom
+  bloomPass.strength = 0.75; // reduced bloom intensity
+  bloomPass.radius = 0.45; // tighter bloom spread
+  composer.addPass(bloomPass);
 
   window.addEventListener("resize", onWindowResize, false);
+}
+
+// Ensure polygon materials do not write to depth buffer so transparent caps don't occlude lines
+function applyPolygonMaterialSettings() {
+  if (!Globe) return;
+  try {
+    Globe.traverse((c) => {
+      // polygon meshes may be named or have __globeObjType
+      if (c && c.isMesh && (c.__globeObjType === 'polygon' || c.name && c.name.toLowerCase().includes('polygon'))) {
+        const mats = Array.isArray(c.material) ? c.material : [c.material];
+        mats.forEach((m) => {
+          try {
+            m.transparent = true;
+            m.depthWrite = false;
+            // keep depthTest so occlusion still works for other objects
+            m.depthTest = true;
+          } catch (e) {}
+        });
+        // render polygons before lines
+        c.renderOrder = 0;
+      }
+      if ((c.type === 'LineSegments' || c.type === 'Line') && c.material) {
+        try {
+          c.material.depthTest = false;
+          c.material.depthWrite = false;
+        } catch (e) {}
+        c.renderOrder = 999;
+      }
+    });
+  } catch (e) {
+    // ignore
+  }
+}
+
+// Reapply material settings repeatedly for a short duration to catch late-created meshes
+function applyPolygonMaterialSettingsWithPolling(durationMs = 800) {
+  applyPolygonMaterialSettings();
+  const start = Date.now();
+  const iv = setInterval(() => {
+    applyPolygonMaterialSettings();
+    if (Date.now() - start > durationMs) clearInterval(iv);
+  }, 60);
+}
+
+// Create additive neon LineSegments for all country exterior rings
+function buildNeonCountryOutlines({ attachToInternal = false } = {}) {
+  if (!countries || !countries.features || !Globe) return;
+
+  // Prefer the actual globe mesh radius if available
+  let baseRadius = 100;
+  if (globeMesh && globeMesh.geometry && globeMesh.geometry.boundingSphere) {
+    baseRadius = globeMesh.geometry.boundingSphere.radius;
+  }
+  const radius = baseRadius * 1.004; // slight lift above surface
+  const positions = [];
+
+  function addEdge(a, b) {
+    const v1 = lonLatToVec(a[0], a[1]);
+    const v2 = lonLatToVec(b[0], b[1]);
+    positions.push(v1.x, v1.y, v1.z, v2.x, v2.y, v2.z);
+  }
+
+  function pushRing(ring) {
+    if (!ring || ring.length < 3) return;
+    for (let i = 0; i < ring.length - 1; i++) addEdge(ring[i], ring[i + 1]);
+    addEdge(ring[ring.length - 1], ring[0]); // close ring
+  }
+
+  function lonLatToVec(lon, lat) {
+    const latRad = lat * Math.PI / 180;
+    // Invert longitude to match three-globe coordinate system (based on raycaster logic)
+    const lonRad = -lon * Math.PI / 180;
+    const cosLat = Math.cos(latRad);
+    return new Vector3(
+      radius * cosLat * Math.cos(lonRad),
+      radius * Math.sin(latRad),
+      radius * cosLat * Math.sin(lonRad)
+    );
+  }
+
+  for (const feat of countries.features) {
+    try {
+      const g = feat.geometry;
+      if (!g) continue;
+      if (g.type === 'Polygon') {
+        if (g.coordinates && g.coordinates.length) pushRing(g.coordinates[0]);
+      } else if (g.type === 'MultiPolygon') {
+        for (let p = 0; p < g.coordinates.length; p++) {
+          const poly = g.coordinates[p];
+          if (poly && poly.length) pushRing(poly[0]);
+        }
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  if (!positions.length) return;
+  const geo = new BufferGeometry();
+  geo.setAttribute('position', new BufferAttribute(new Float32Array(positions), 3));
+  const mat = new LineBasicMaterial({
+    color: 0x3a9ad8,
+    transparent: true,
+    opacity: 0.60,
+    blending: AdditiveBlending,
+    depthTest: false,
+    depthWrite: false
+  });
+  const lines = new LineSegments(geo, mat);
+  lines.renderOrder = 120;
+  lines.name = 'neonCountryOutlines';
+
+  // If animateIn only transforms internal globe mesh, attach outlines there
+  // Attach to internal globeMesh so outlines follow the animateIn rotation/scale
+  let target = Globe;
+  if (globeMesh) {
+    target = globeMesh;
+  } else {
+    // Try to find it if global var not yet set
+    Globe.traverse(c => {
+      if (c.__globeObjType === 'globe') target = c;
+    });
+  }
+  target.add(lines);
 }
 
 // SECTION Globe
@@ -160,70 +296,14 @@ function initGlobe() {
       }
       
       // 默认高度计算 - 再次降低高度差值
-      const altitude = feat && feat.__selected ? 0.06 : 0.02;
+      const altitude = feat && feat.__selected ? 0.06 : 0.0; // 未选中国家不再隆起
       return altitude;
     })
-    .polygonCapColor((feat) => {
-      // 如果正在进行颜色过渡动画，且当前特征是目标特征
-      if (colorTransition.isAnimating && feat === colorTransition.targetFeature) {
-        const now = Date.now();
-        const elapsed = now - colorTransition.startTime;
-        const progress = Math.min(elapsed / colorTransition.duration, 1);
-        
-        // 使用缓动函数使过渡更平滑
-        const easedProgress = 1 - Math.pow(1 - progress, 3); // easeOutCubic
-        
-        // 插值颜色
-        const interpolatedColor = interpolateColor(colorTransition.fromColor, colorTransition.toColor, easedProgress);
-        
-        // 动画结束时清除动画状态
-        if (progress >= 1) {
-          colorTransition.isAnimating = false;
-        }
-        
-        return interpolatedColor;
-      }
-      
-      // Selected country: warm off-white (米白)
-      if (feat && feat.__selected) return "rgba(245,240,230,0.995)";
-
-      // Unselected: light cyan/blue base with tiny variation by centroid
-      function centroidOfFeature(f) {
-        try {
-          const geom = f.geometry;
-          if (!geom) return [0, 0];
-          let coords = null;
-          if (geom.type === "Polygon") coords = geom.coordinates[0];
-          else if (geom.type === "MultiPolygon") coords = geom.coordinates[0] && geom.coordinates[0][0];
-          if (!coords || !coords.length) return [0, 0];
-          let sx = 0, sy = 0, n = 0;
-          for (let i = 0; i < coords.length; i++) {
-            const c = coords[i];
-            sx += c[0];
-            sy += c[1];
-            n++;
-          }
-          return [sx / n, sy / n];
-        } catch (e) {
-          return [0, 0];
-        }
-      }
-
-      const [lon, lat] = centroidOfFeature(feat || { geometry: null });
-      const lonNorm = (lon + 180) / 360;
-      const latNorm = (lat + 90) / 180;
-
-      // Light blue/cyan: hue ~195..205, saturation moderate, lightness high
-      const hue = 200 + (lonNorm - 0.5) * 6 + (latNorm - 0.5) * 3;
-      const saturation = 50 + (lonNorm - 0.5) * 6;
-      const lightness = 78 + (1 - Math.abs(latNorm - 0.5)) * 4;
-
-      return `hsl(${Math.round(hue)}, ${Math.round(saturation)}%, ${Math.round(lightness)}%)`;
-    })
-    // side color: softer shadow to reduce harsh contrast but keep reasonably opaque
-    .polygonSideColor(() => "rgba(30,50,80,0.88)")
-    // stronger stroke so country boundaries are clear against ocean and neighbors (more opaque to avoid flicker)
-    .polygonStrokeColor(() => "rgba(34,48,72,0.92)")
+    // 不渲染填充与侧面，仅渲染边线（stroke）
+    .polygonCapColor(() => "rgba(0,0,0,0)")
+    .polygonSideColor(() => "rgba(0,0,0,0)")
+    // 边线：默认较细，可在选中时加强
+    .polygonStrokeColor(() => "rgba(0,0,0,0)")
     .polygonsTransitionDuration(0)  // 禁用内置过渡动画，立即更新
     // Note: `polygonLabel` is not available on the bundled three-globe version
     // used in this project, so we omit it here to avoid runtime errors.
@@ -295,7 +375,7 @@ function initGlobe() {
       console.log("Clicked feature, starting animations immediately:", 
         foundFeat.properties?.ADMIN || foundFeat.properties?.name);
       
-      // 尝试直接操作几何体
+        // ...existing code...
       if (tryDirectManipulation(foundFeat, willBeSelected)) {
         console.log("Using direct geometry manipulation");
         isDirectManipulation = true;
@@ -310,6 +390,7 @@ function initGlobe() {
         // 立即触发一次更新
         console.log("Triggering immediate update at:", Date.now());
         Globe.polygonsData(countries.features);
+        applyPolygonMaterialSettingsWithPolling();
       }
     } else {
       // eslint-disable-next-line no-console
@@ -331,6 +412,7 @@ function initGlobe() {
         // 立即触发一次更新
         console.log("Triggering immediate update for ocean click at:", Date.now());
         Globe.polygonsData(countries.features);
+        applyPolygonMaterialSettingsWithPolling();
       }
     }
   });
@@ -422,7 +504,7 @@ function initGlobe() {
     raised: "rgba(245,240,230,0.995)",
     side: "rgba(30,50,80,0.88)",
     stroke: "rgba(34,48,72,0.92)",
-    altitude: { normal: 0.02, raised: 0.06 }
+    altitude: { normal: 0.0, raised: 0.06 }
   };
 
   // Apply static polygon settings (side and stroke colors only, other settings are configured earlier)
@@ -434,30 +516,68 @@ function initGlobe() {
   // --- 科技蓝发光风格材质 ---
   try {
     const globeMaterialOverride = Globe.globeMaterial();
-    // 使用MeshPhysicalMaterial参数增强科技感
-    globeMaterialOverride.color = new Color(0x142a5c); // 深蓝主色
-    globeMaterialOverride.emissive = new Color(0x1e90ff); // 强蓝色发光
-    globeMaterialOverride.emissiveIntensity = 0.55; // 发光强度提升
-    globeMaterialOverride.metalness = 0.85; // 高金属度
-    globeMaterialOverride.roughness = 0.18; // 低粗糙度
-    globeMaterialOverride.clearcoat = 0.7; // 增加清漆层
-    globeMaterialOverride.clearcoatRoughness = 0.12;
+    // 深色内核 + 更强发光
+    globeMaterialOverride.color = new Color(0x0b1224);
+    globeMaterialOverride.emissive = new Color(0x0d4bff);
+    globeMaterialOverride.emissiveIntensity = 0.55; // reduce core emissive brightness
+    globeMaterialOverride.metalness = 0.6;
+    globeMaterialOverride.roughness = 0.12;
+    globeMaterialOverride.clearcoat = 0.8;
+    globeMaterialOverride.clearcoatRoughness = 0.08;
     globeMaterialOverride.transparent = true;
-    globeMaterialOverride.opacity = 0.75; // 半透明效果
-    // shininess/specular参数仅在MeshPhongMaterial有效，MeshPhysicalMaterial不需要
-
-    // 大气层参数：亮蓝色光晕，增强科技感
+    globeMaterialOverride.opacity = 0.85;
+    // Atmosphere tuned for bloom
     Globe.showAtmosphere(true);
-    Globe.atmosphereColor("#4fc3f7"); // 亮蓝色
-    Globe.atmosphereAltitude(0.38); // 光晕更大
-  } catch (e) {
-    // ignore if globe material not accessible yet
-  }
+    Globe.atmosphereColor("#0d4bff"); // darker atmosphere color
+    Globe.atmosphereAltitude(0.25); // slightly reduced altitude
+  } catch (e) {}
 
   scene.add(Globe);
+
+  // Outer glow shell slightly larger sphere
+  if (!globeMesh) {
+    // Attempt to locate after initial add
+    scene.traverse((obj) => { if (obj && obj.__globeObjType === 'globe') globeMesh = obj; });
+  }
+  const baseRadius = 100; // three-globe default radius assumption
+  const glowGeo = new SphereGeometry(baseRadius * 1.025, 64, 64);
+  const glowMat = new MeshBasicMaterial({
+    color: 0x1c6fd6, // deeper blue
+    transparent: true,
+    opacity: 0.10, // reduced glow shell opacity
+    blending: AdditiveBlending,
+    depthWrite: false
+  });
+  const glowShell = new Mesh(glowGeo, glowMat);
+  glowShell.name = 'glowShell';
+  glowShell.renderOrder = 15;
+  scene.add(glowShell);
+
+  // Removed early build; will build after globe ready to follow initial animation
   // Debug log to confirm globe was added
   // eslint-disable-next-line no-console
   console.log("Globe added to scene:", Globe);
+
+  // After globe internal meshes are ready, aggressively reapply material settings
+  if (typeof Globe.onGlobeReady === 'function') {
+    Globe.onGlobeReady(() => {
+      console.log('Globe ready callback - applying polygon material settings with polling');
+      applyPolygonMaterialSettingsWithPolling(1000);
+      // Ensure any stale outlines are removed before rebuilding
+      const existing = Globe.getObjectByName('neonCountryOutlines');
+      if (existing) existing.parent.remove(existing);
+      // Rebuild outlines attached to Globe
+      buildNeonCountryOutlines();
+    });
+  } else {
+    // Fallback: schedule polling & delayed outline build
+    setTimeout(() => {
+      applyPolygonMaterialSettingsWithPolling(800);
+      const existing = Globe.getObjectByName('neonCountryOutlines');
+      if (existing) existing.parent.remove(existing);
+      buildNeonCountryOutlines();
+    }, 300);
+  }
 
   // Find the actual globe mesh object in the scene (three-globe sets __globeObjType = 'globe')
   scene.traverse((obj) => {
@@ -467,6 +587,8 @@ function initGlobe() {
       console.log("Found globe mesh:", globeMesh);
     }
   });
+  // Ensure polygon materials behave correctly for transparent caps/sides
+  applyPolygonMaterialSettings();
   // Apply polygon offset and render order tweaks to avoid z-fighting / flicker when rotating
   if (globeMesh) {
     globeMesh.traverse((c) => {
@@ -481,6 +603,13 @@ function initGlobe() {
             m.polygonOffsetUnits = 1.0;
             // Ensure depthTest remains enabled but bias prevents z-fighting
             m.depthTest = true;
+            // If this mesh is a polygon cap/side, make transparent and avoid writing depth so back lines remain visible
+            try {
+              if (m.userData && m.userData.__globeObjType === 'polygon' || c.__globeObjType === 'polygon') {
+                m.transparent = true;
+                m.depthWrite = false;
+              }
+            } catch (e) {}
           } catch (e) {
             // ignore materials that do not support these props
           }
@@ -505,6 +634,8 @@ function onWindowResize() {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
+  if (composer) composer.setSize(window.innerWidth, window.innerHeight);
+  if (bloomPass) bloomPass.setSize(window.innerWidth, window.innerHeight);
 }
 
 // 尝试直接操作几何体实现立即响应
@@ -573,8 +704,8 @@ function startColorTransition(feature, toSelected) {
 
 // 高度过渡辅助函数
 function startAltitudeTransition(feature, toSelected) {
-  const fromAltitude = toSelected ? 0.02 : 0.06;  // 起始高度（再次降低）
-  const toAltitude = toSelected ? 0.06 : 0.02;    // 目标高度（再次降低）
+  const fromAltitude = toSelected ? 0.0 : 0.06;  // 起始高度：选中从0.0开始
+  const toAltitude = toSelected ? 0.06 : 0.0;    // 目标高度：取消选中回到0.0
   
   console.log(`STARTING altitude animation NOW: ${fromAltitude} -> ${toAltitude} at:`, Date.now());
   
@@ -699,9 +830,18 @@ function animate() {
   
   if (needsUpdate) {
     Globe.polygonsData(countries.features);
+    // polygonsData may recreate meshes/materials asynchronously — reapply settings several times shortly after
+    applyPolygonMaterialSettings();
+    setTimeout(applyPolygonMaterialSettings, 50);
+    setTimeout(applyPolygonMaterialSettings, 150);
+    setTimeout(applyPolygonMaterialSettings, 350);
   }
   
-  renderer.render(scene, camera);
+  if (composer) {
+    composer.render();
+  } else {
+    renderer.render(scene, camera);
+  }
   requestAnimationFrame(animate);
 }
 
