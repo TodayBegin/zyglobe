@@ -28,7 +28,7 @@ let globeMesh = null;
 let colorTransition = {
   isAnimating: false,
   startTime: 0,
-  duration: 1800, // 颜色过渡时间 1800ms
+  duration: 300, // 颜色过渡时间 300ms (Quick fade-in)
   fromColor: null,
   toColor: null,
   targetFeature: null
@@ -64,7 +64,7 @@ function init() {
   // Initialize scene, light
   scene = new Scene();
   // Ambient similar to `src/index.js` for consistent lighting — increase to soften shadows
-  scene.add(new AmbientLight(0xbbbbbb, 0.45));
+  scene.add(new AmbientLight(0xbbbbbb, 0.03));
   // Background matched to reference index
   scene.background = new Color(0x040d21);
 
@@ -74,15 +74,15 @@ function init() {
   camera.updateProjectionMatrix();
 
   // Main directional light (softened)
-  const dLight = new DirectionalLight(0xffffff, 0.5);
+  const dLight = new DirectionalLight(0xffffff, 0.2);
   dLight.position.set(-800, 2000, 400);
   camera.add(dLight);
   // Secondary directional light (reduced intensity)
-  const dLight1 = new DirectionalLight(0x7982f6, 0.6);
+  const dLight1 = new DirectionalLight(0x7982f6, 0.2);
   dLight1.position.set(-200, 500, 200);
   camera.add(dLight1);
   // Fill point light softened to reduce harsh specular spots
-  const dLight2 = new PointLight(0x8566cc, 0.25);
+  const dLight2 = new PointLight(0x8566cc, 0.1);
   dLight2.position.set(-200, 500, 200);
   camera.add(dLight2);
 
@@ -122,9 +122,9 @@ function init() {
   const renderPass = new RenderPass(scene, camera);
   composer.addPass(renderPass);
   bloomPass = new UnrealBloomPass(new Vector3(window.innerWidth, window.innerHeight), 0.75, 0.45, 0.1);
-  bloomPass.threshold = 0.1; // raise threshold so only brightest parts bloom
-  bloomPass.strength = 0.75; // reduced bloom intensity
-  bloomPass.radius = 0.45; // tighter bloom spread
+  bloomPass.threshold = 0.15; // raise threshold so only brightest parts bloom
+  bloomPass.strength = 0.6; // reduced bloom intensity
+  bloomPass.radius = 0.4; // tighter bloom spread
   composer.addPass(bloomPass);
 
   window.addEventListener("resize", onWindowResize, false);
@@ -144,10 +144,31 @@ function applyPolygonMaterialSettings() {
             m.depthWrite = false;
             // keep depthTest so occlusion still works for other objects
             m.depthTest = true;
+            
+            // Fix z-fighting with globe surface
+            m.polygonOffset = true;
+            m.polygonOffsetFactor = -5.0; // Pull towards camera more aggressively
+            m.polygonOffsetUnits = -10.0;
+
+            // Apply fluorescent glow effect to selected country
+            if (c.__data && c.__data.__selected) {
+              // Copy the current color (which is animating) to emissive
+              if (m.color) {
+                m.emissive.copy(m.color);
+                // Boost emissive intensity for the "fluorescent" look
+                m.emissiveIntensity = 1.2; 
+                // Ensure opacity is set for the "fade" look
+                m.opacity = 0.4;
+              }
+            } else {
+              // Reset for unselected
+              m.emissive.setHex(0x000000);
+              m.emissiveIntensity = 0;
+            }
           } catch (e) {}
         });
-        // render polygons before lines
-        c.renderOrder = 0;
+        // render polygons before lines but after globe sphere
+        c.renderOrder = 10;
       }
       if ((c.type === 'LineSegments' || c.type === 'Line') && c.material) {
         try {
@@ -229,7 +250,7 @@ function buildNeonCountryOutlines({ attachToInternal = false } = {}) {
   const mat = new LineBasicMaterial({
     color: 0x3a9ad8,
     transparent: true,
-    opacity: 0.60,
+    opacity: 0.4,
     blending: AdditiveBlending,
     depthTest: false,
     depthWrite: false
@@ -296,11 +317,27 @@ function initGlobe() {
       }
       
       // 默认高度计算 - 再次降低高度差值
-      const altitude = feat && feat.__selected ? 0.06 : 0.0; // 未选中国家不再隆起
+      const altitude = feat && feat.__selected ? 0.06 : 0.01; // Lift more to avoid z-fighting
       return altitude;
     })
     // 不渲染填充与侧面，仅渲染边线（stroke）
-    .polygonCapColor(() => "rgba(0,0,0,0)")
+    .polygonCapColor((feat) => {
+      // Handle color transition animation
+      if (colorTransition.isAnimating && feat === colorTransition.targetFeature) {
+        const now = Date.now();
+        const elapsed = now - colorTransition.startTime;
+        const progress = Math.min(elapsed / colorTransition.duration, 1);
+        
+        if (progress >= 1) {
+          colorTransition.isAnimating = false; // Mark as finished
+          return colorTransition.toColor;
+        }
+        return interpolateColor(colorTransition.fromColor, colorTransition.toColor, progress);
+      }
+      // Static state
+      if (feat.__selected) return "rgba(50, 220, 255, 0.4)";
+      return "rgba(0,0,0,0)";
+    })
     .polygonSideColor(() => "rgba(0,0,0,0)")
     // 边线：默认较细，可在选中时加强
     .polygonStrokeColor(() => "rgba(0,0,0,0)")
@@ -519,7 +556,7 @@ function initGlobe() {
     // 深色内核 + 更强发光
     globeMaterialOverride.color = new Color(0x0b1224);
     globeMaterialOverride.emissive = new Color(0x0d4bff);
-    globeMaterialOverride.emissiveIntensity = 0.55; // reduce core emissive brightness
+    globeMaterialOverride.emissiveIntensity = 0.2; // reduce core emissive brightness
     globeMaterialOverride.metalness = 0.6;
     globeMaterialOverride.roughness = 0.12;
     globeMaterialOverride.clearcoat = 0.8;
@@ -529,7 +566,7 @@ function initGlobe() {
     // Atmosphere tuned for bloom
     Globe.showAtmosphere(true);
     Globe.atmosphereColor("#0d4bff"); // darker atmosphere color
-    Globe.atmosphereAltitude(0.25); // slightly reduced altitude
+    Globe.atmosphereAltitude(0.15); // slightly reduced altitude
   } catch (e) {}
 
   scene.add(Globe);
@@ -544,7 +581,7 @@ function initGlobe() {
   const glowMat = new MeshBasicMaterial({
     color: 0x1c6fd6, // deeper blue
     transparent: true,
-    opacity: 0.10, // reduced glow shell opacity
+    opacity: 0.05, // reduced glow shell opacity
     blending: AdditiveBlending,
     depthWrite: false
   });
@@ -690,9 +727,14 @@ function tryDirectManipulation(feature, toSelected) {
 
 // 颜色过渡辅助函数
 function startColorTransition(feature, toSelected) {
-  // 获取实际的起始和目标颜色
-  const actualFromColor = toSelected ? getUnselectedColor(feature) : "rgba(245,240,230,0.995)";
-  const actualToColor = toSelected ? "rgba(245,240,230,0.995)" : getUnselectedColor(feature);
+  // Use a bright Cyber Blue/Cyan for selected state
+  // Unselected state is transparent but with same base color to avoid black fade-in
+  const baseColor = "50, 220, 255";
+  const selectedColor = `rgba(${baseColor}, 0.4)`;
+  const unselectedColor = `rgba(${baseColor}, 0.0)`;
+  
+  const actualFromColor = toSelected ? unselectedColor : selectedColor;
+  const actualToColor = toSelected ? selectedColor : unselectedColor;
   
   // 立即启动颜色动画，不再延迟
   colorTransition.isAnimating = true;
@@ -704,8 +746,8 @@ function startColorTransition(feature, toSelected) {
 
 // 高度过渡辅助函数
 function startAltitudeTransition(feature, toSelected) {
-  const fromAltitude = toSelected ? 0.0 : 0.06;  // 起始高度：选中从0.0开始
-  const toAltitude = toSelected ? 0.06 : 0.0;    // 目标高度：取消选中回到0.0
+  const fromAltitude = toSelected ? 0.01 : 0.06;  // 起始高度：选中从0.01开始
+  const toAltitude = toSelected ? 0.06 : 0.01;    // 目标高度：取消选中回到0.01
   
   console.log(`STARTING altitude animation NOW: ${fromAltitude} -> ${toAltitude} at:`, Date.now());
   
@@ -757,56 +799,30 @@ function interpolateColor(fromColor, toColor, progress) {
   // 解析颜色值
   function parseColor(colorStr) {
     if (colorStr.startsWith('rgba(')) {
+      const values = colorStr.match(/[\d.]+/g);
+      return [parseFloat(values[0]), parseFloat(values[1]), parseFloat(values[2]), parseFloat(values[3])];
+    } else if (colorStr.startsWith('rgb(')) {
       const values = colorStr.match(/\d+/g);
-      return [parseInt(values[0]), parseInt(values[1]), parseInt(values[2])];
-    } else if (colorStr.startsWith('hsl(')) {
-      // 简化处理，返回默认的蓝色基础色
-      return [117, 100, 173];
+      return [parseInt(values[0]), parseInt(values[1]), parseInt(values[2]), 1];
     }
-    // 默认返回蓝色
-    return [117, 100, 173];
+    // Default fallback
+    return [0, 0, 0, 0];
   }
-  
-  // RGB转换到感知线性空间
-  function srgbToLinear(c) {
-    c = c / 255;
-    return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
-  }
-  
-  // 从感知线性空间转换回RGB
-  function linearToSrgb(c) {
-    c = c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
-    return Math.round(Math.max(0, Math.min(1, c)) * 255);
-  }
-  
-  const [r1, g1, b1] = parseColor(fromColor);
-  const [r2, g2, b2] = parseColor(toColor);
-  
-  // 转换到线性空间进行插值
-  const lr1 = srgbToLinear(r1);
-  const lg1 = srgbToLinear(g1);
-  const lb1 = srgbToLinear(b1);
-  
-  const lr2 = srgbToLinear(r2);
-  const lg2 = srgbToLinear(g2);
-  const lb2 = srgbToLinear(b2);
-  
+
+  const [r1, g1, b1, a1] = parseColor(fromColor);
+  const [r2, g2, b2, a2] = parseColor(toColor);
+
   // 使用更平滑的缓动函数
   const easedProgress = progress < 0.5 
     ? 4 * progress * progress * progress 
     : 1 - Math.pow(-2 * progress + 2, 3) / 2; // easeInOutCubic
-  
-  // 在线性空间中插值
-  const lr = lr1 + (lr2 - lr1) * easedProgress;
-  const lg = lg1 + (lg2 - lg1) * easedProgress;
-  const lb = lb1 + (lb2 - lb1) * easedProgress;
-  
-  // 转换回sRGB空间
-  const r = linearToSrgb(lr);
-  const g = linearToSrgb(lg);
-  const b = linearToSrgb(lb);
-  
-  return `rgba(${r},${g},${b},0.995)`;
+
+  const r = Math.round(r1 + (r2 - r1) * easedProgress);
+  const g = Math.round(g1 + (g2 - g1) * easedProgress);
+  const b = Math.round(b1 + (b2 - b1) * easedProgress);
+  const a = a1 + (a2 - a1) * easedProgress;
+
+  return `rgba(${r},${g},${b},${a.toFixed(3)})`;
 }
 
 function animate() {
@@ -821,11 +837,8 @@ function animate() {
   }
   
   if (colorTransition.isAnimating) {
-    // 颜色动画的更新频率可以低一些
-    const elapsed = Date.now() - colorTransition.startTime;
-    if (elapsed % 33 < 16) { // 约本30fps而不是60fps
-      needsUpdate = true;
-    }
+    // Update every frame for smooth fast transition (300ms)
+    needsUpdate = true;
   }
   
   if (needsUpdate) {
