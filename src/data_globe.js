@@ -1,5 +1,5 @@
 ﻿import ThreeGlobe from "three-globe";
-import { WebGLRenderer, Scene, SphereGeometry, MeshBasicMaterial, Mesh, AdditiveBlending, Vector3, Group, BufferGeometry, LineSegments, LineBasicMaterial, BufferAttribute } from "three";
+import { WebGLRenderer, Scene, SphereGeometry, MeshBasicMaterial, Mesh, AdditiveBlending, NormalBlending, Vector3, Group, BufferGeometry, LineSegments, LineBasicMaterial, ShaderMaterial, BufferAttribute, Points, PointsMaterial, Float32BufferAttribute } from "three";
 import {
   PerspectiveCamera,
   AmbientLight,
@@ -18,10 +18,13 @@ import { createGlowMesh } from "three-glow-mesh";
 import countries from "./files/ne_110m_admin_0_countries.geojson";
 import travelHistory from "./files/my-flights.json";
 import airportHistory from "./files/my-airports.json";
+import { LineSegments2 } from 'three/examples/jsm/lines/LineSegments2.js';
+import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
+import { LineSegmentsGeometry } from 'three/examples/jsm/lines/LineSegmentsGeometry.js';
 
 let renderer, camera, scene, controls, composer, bloomPass;
 let Globe;
-let raycaster, mouseCoords, selectedFeature = null;
+let raycaster, mouseCoords, selectedFeature = null, hoverFeature = null;
 let globeMesh = null;
 
 // 颜色过渡动画相关变量
@@ -64,7 +67,8 @@ function init() {
   // Initialize scene, light
   scene = new Scene();
   // Ambient similar to `src/index.js` for consistent lighting — increase to soften shadows
-  scene.add(new AmbientLight(0xbbbbbb, 0.03));
+  // Increased ambient light to reduce eye strain from high contrast
+  scene.add(new AmbientLight(0xbbbbbb, 0.15));
   // Background matched to reference index
   scene.background = new Color(0x040d21);
 
@@ -91,6 +95,9 @@ function init() {
   camera.position.y = 0;
 
   scene.add(camera);
+
+  // Add starfield background
+  createStarfield();
 
   // Additional effects
   // Use a less aggressive fog so the globe is not immediately obscured
@@ -120,11 +127,12 @@ function init() {
   // Postprocessing: composer + bloom
   composer = new EffectComposer(renderer);
   const renderPass = new RenderPass(scene, camera);
+  renderPass.clear = true; // Explicitly ensure clearing to prevent trails/ghosting
   composer.addPass(renderPass);
   bloomPass = new UnrealBloomPass(new Vector3(window.innerWidth, window.innerHeight), 0.75, 0.45, 0.1);
-  bloomPass.threshold = 0.15; // raise threshold so only brightest parts bloom
-  bloomPass.strength = 0.6; // reduced bloom intensity
-  bloomPass.radius = 0.4; // tighter bloom spread
+  bloomPass.threshold = 0.25; // raise threshold to limit bloom to very bright areas only
+  bloomPass.strength = 0.3; // reduced bloom intensity significantly to reduce glare
+  bloomPass.radius = 0.5; // softer bloom spread
   composer.addPass(bloomPass);
 
   window.addEventListener("resize", onWindowResize, false);
@@ -141,29 +149,59 @@ function applyPolygonMaterialSettings() {
         mats.forEach((m) => {
           try {
             m.transparent = true;
-            m.depthWrite = false;
-            // keep depthTest so occlusion still works for other objects
+            if (c.__data && (c.__data.__selected || c.__data.__hover)) {
+              m.depthWrite = false; // keep interactive polygons non-occluding for glow/hover
+            } else {
+              m.depthWrite = true; // allow non-interactive polygons to occlude back-face lines
+            }
             m.depthTest = true;
             
-            // Fix z-fighting with globe surface
+            // 根据状态调整 polygonOffset，减少穿插与视觉漂浮
             m.polygonOffset = true;
-            m.polygonOffsetFactor = -5.0; // Pull towards camera more aggressively
-            m.polygonOffsetUnits = -10.0;
+            if (c.__data && c.__data.__selected) {
+              m.polygonOffsetFactor = -5.0;
+              m.polygonOffsetUnits = -8.0;
+            } else if (c.__data && c.__data.__hover) {
+              m.polygonOffsetFactor = -2.0; // 悬停时轻偏移 + 微高度，降低漂浮感
+              m.polygonOffsetUnits = -3.0;
+            } else {
+              m.polygonOffsetFactor = -1.0; // 贴面最小偏移
+              m.polygonOffsetUnits = -1.0;
+            }
 
             // Apply fluorescent glow effect to selected country
-            if (c.__data && c.__data.__selected) {
-              // Copy the current color (which is animating) to emissive
-              if (m.color) {
-                m.emissive.copy(m.color);
-                // Boost emissive intensity for the "fluorescent" look
-                m.emissiveIntensity = 1.2; 
-                // Ensure opacity is set for the "fade" look
-                m.opacity = 0.4;
-              }
+            let targetIntensity = 0.0;
+            if (c.__data && c.__data.__selected) targetIntensity = 0.8; // Reduced from 1.2 for comfort
+            
+            // If animating, interpolate emissive intensity to prevent flicker
+            if (colorTransition.isAnimating && c.__data === colorTransition.targetFeature) {
+               const elapsed = Date.now() - colorTransition.startTime;
+               const progress = Math.min(elapsed / colorTransition.duration, 1);
+               // Use same easing as color
+               const eased = progress < 0.5 ? 4 * progress * progress * progress : 1 - Math.pow(-2 * progress + 2, 3) / 2;
+               
+               if (c.__data.__selected) {
+                 // Fading IN: 0.0 -> 0.8
+                 m.emissiveIntensity = 0.0 + (0.8 - 0.0) * eased;
+               } else {
+                 // Fading OUT: 0.8 -> 0.0
+                 m.emissiveIntensity = 0.8 - (0.8 - 0.0) * eased;
+               }
+               
+               // Ensure emissive color is set to match the fading color
+               if (m.color) m.emissive.copy(m.color);
+               // Ensure opacity matches the fade (though polygonCapColor handles this mostly)
+               // m.opacity = ... (handled by color alpha)
+               
             } else {
-              // Reset for unselected
-              m.emissive.setHex(0x000000);
-              m.emissiveIntensity = 0;
+               // Static state
+               m.emissiveIntensity = targetIntensity;
+               if (targetIntensity > 0 && m.color) {
+                 m.emissive.copy(m.color);
+                 m.opacity = 0.4;
+               } else {
+                 m.emissive.setHex(0x000000);
+               }
             }
           } catch (e) {}
         });
@@ -172,6 +210,8 @@ function applyPolygonMaterialSettings() {
       }
       if ((c.type === 'LineSegments' || c.type === 'Line') && c.material) {
         try {
+          // Completely hide original lines to prevent interference/z-fighting with fat lines
+          c.visible = false;
           c.material.depthTest = false;
           c.material.depthWrite = false;
         } catch (e) {}
@@ -202,7 +242,8 @@ function buildNeonCountryOutlines({ attachToInternal = false } = {}) {
   if (globeMesh && globeMesh.geometry && globeMesh.geometry.boundingSphere) {
     baseRadius = globeMesh.geometry.boundingSphere.radius;
   }
-  const radius = baseRadius * 1.004; // slight lift above surface
+  // Add a tiny micro-lift (0.01%) to prevent z-fighting artifacts without looking "floating"
+  const radius = baseRadius * 1.0001; 
   const positions = [];
 
   function addEdge(a, b) {
@@ -245,19 +286,73 @@ function buildNeonCountryOutlines({ attachToInternal = false } = {}) {
   }
 
   if (!positions.length) return;
-  const geo = new BufferGeometry();
-  geo.setAttribute('position', new BufferAttribute(new Float32Array(positions), 3));
-  const mat = new LineBasicMaterial({
-    color: 0x3a9ad8,
+  
+  // Use LineSegmentsGeometry for "Fat Lines" (width > 1px)
+  const geo = new LineSegmentsGeometry();
+  geo.setPositions(positions);
+  
+  const mat = new LineMaterial({
+    color: 0x44aadd, // slightly softer blue
+    linewidth: 2.5, // Physical width in pixels
+    resolution: new Vector2(window.innerWidth, window.innerHeight), // Necessary for LineMaterial
+    dashed: false,
+    alphaToCoverage: false, // Disable to prevent artifacts (black lines) inside the fat lines
+    worldUnits: false,
     transparent: true,
-    opacity: 0.4,
-    blending: AdditiveBlending,
-    depthTest: false,
-    depthWrite: false
+    opacity: 0.5, // reduced opacity to blend better
+    blending: NormalBlending,
+    depthTest: true,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -2.0, // Reduced offset since we have micro-lift
+    polygonOffsetUnits: -4.0
   });
-  const lines = new LineSegments(geo, mat);
+
+  // Inject custom shader logic for edge fading (Fresnel effect)
+  mat.onBeforeCompile = (shader) => {
+    shader.vertexShader = `
+      varying float vDot;
+      ${shader.vertexShader}
+    `.replace(
+      '#include <fog_vertex>',
+      `
+      #include <fog_vertex>
+      // Calculate view-dependent fade based on normal of the segment center
+      vec3 centerPos = (instanceStart + instanceEnd) * 0.5;
+      vec3 normal = normalize(centerPos);
+      vec3 transformedNormal = normalize(normalMatrix * normal);
+      vec4 mvPositionCenter = modelViewMatrix * vec4(centerPos, 1.0);
+      vec3 viewDir = normalize(-mvPositionCenter.xyz);
+      vDot = dot(transformedNormal, viewDir);
+      `
+    );
+    shader.fragmentShader = `
+      varying float vDot;
+      ${shader.fragmentShader}
+    `.replace(
+      '#include <fog_fragment>',
+      `
+      #include <fog_fragment>
+      float front = smoothstep(0.05, 0.55, vDot);
+      float fade;
+      if (vDot >= 0.0) {
+        fade = front;
+      } else {
+        float backSuppression = smoothstep(-0.2, 0.0, vDot);
+        fade = backSuppression * 0.15; // retain minimal horizon hint
+      }
+      gl_FragColor.a *= fade;
+      `
+    );
+  };
+
+  const lines = new LineSegments2(geo, mat);
   lines.renderOrder = 120;
   lines.name = 'neonCountryOutlines';
+  // Ensure frustum culling doesn't clip fat lines prematurely
+  lines.computeLineDistances(); 
+
+  // If animateIn only transforms internal globe mesh, attach outlines there
 
   // If animateIn only transforms internal globe mesh, attach outlines there
   // Attach to internal globeMesh so outlines follow the animateIn rotation/scale
@@ -271,6 +366,41 @@ function buildNeonCountryOutlines({ attachToInternal = false } = {}) {
     });
   }
   target.add(lines);
+}
+
+// Create a starfield background
+function createStarfield() {
+  const vertices = [];
+  const count = 3000;
+  for (let i = 0; i < count; i++) {
+    // Random positions in a large cube
+    const x = (Math.random() - 0.5) * 4000;
+    const y = (Math.random() - 0.5) * 4000;
+    const z = (Math.random() - 0.5) * 4000;
+    // Avoid placing stars too close to the center (globe)
+    if (Math.abs(x) < 500 && Math.abs(y) < 500 && Math.abs(z) < 500) {
+      i--;
+      continue;
+    }
+    vertices.push(x, y, z);
+  }
+  
+  const geometry = new BufferGeometry();
+  geometry.setAttribute('position', new Float32BufferAttribute(vertices, 3));
+  
+  // Simple white points
+  const material = new PointsMaterial({ 
+    color: 0x88ccff, // slight blue tint
+    size: 1.5, // smaller stars
+    sizeAttenuation: true,
+    transparent: true, 
+    opacity: 0.3, // reduced opacity for less visual noise
+    blending: AdditiveBlending
+  });
+  
+  const stars = new Points(geometry, material);
+  stars.name = 'starfield';
+  scene.add(stars);
 }
 
 // SECTION Globe
@@ -311,13 +441,16 @@ function initGlobe() {
         if (progress >= 1) {
           altitudeTransition.isAnimating = false;
           console.log("Altitude animation completed at:", now);
+          // Fall through to static logic to ensure correct final state (e.g. hover altitude)
+        } else {
+          return interpolatedAltitude;
         }
-        
-        return interpolatedAltitude;
       }
       
-      // 默认高度计算 - 再次降低高度差值
-      const altitude = feat && feat.__selected ? 0.06 : 0.01; // Lift more to avoid z-fighting
+      // 默认高度计算：选中抬升；悬停给予极小抬升避免与球面穿插；其余贴面
+      if (feat && feat.__selected) return 0.06;
+      if (feat && feat.__hover) return 0.003; // 微抬升防止 hover 填充与球面 z-fighting
+      const altitude = 0.0;
       return altitude;
     })
     // 不渲染填充与侧面，仅渲染边线（stroke）
@@ -330,12 +463,14 @@ function initGlobe() {
         
         if (progress >= 1) {
           colorTransition.isAnimating = false; // Mark as finished
-          return colorTransition.toColor;
+          // Fall through to static logic
+        } else {
+          return interpolateColor(colorTransition.fromColor, colorTransition.toColor, progress);
         }
-        return interpolateColor(colorTransition.fromColor, colorTransition.toColor, progress);
       }
       // Static state
       if (feat.__selected) return "rgba(50, 220, 255, 0.4)";
+      if (feat.__hover) return "rgba(50, 220, 255, 0.15)"; // faint hover fill
       return "rgba(0,0,0,0)";
     })
     .polygonSideColor(() => "rgba(0,0,0,0)")
@@ -402,6 +537,11 @@ function initGlobe() {
       // 清除之前选中的国家
       if (selectedFeature && selectedFeature !== foundFeat) {
         selectedFeature.__selected = false;
+        selectedFeature.__hover = false; // Ensure old selection is not hovered
+        
+        // Old selection deselects -> goes to 0.0 (not hovered)
+        startAltitudeTransition(selectedFeature, false); 
+        startColorTransition(selectedFeature, false);
       }
       
       // 更新选中状态
@@ -409,10 +549,21 @@ function initGlobe() {
       foundFeat.__selected = willBeSelected;
       selectedFeature = willBeSelected ? foundFeat : null;
       
+      // Update hover state based on selection
+      if (willBeSelected) {
+        // Selected: treat as not hovered for styling (glow handles it)
+        // But we know we came from hover, so animations will handle the transition from hover state
+        foundFeat.__hover = false;
+        if (hoverFeature === foundFeat) hoverFeature = null;
+      } else {
+        // Deselected: we are still over it, so it is hovered
+        foundFeat.__hover = true;
+        hoverFeature = foundFeat;
+      }
+      
       console.log("Clicked feature, starting animations immediately:", 
         foundFeat.properties?.ADMIN || foundFeat.properties?.name);
       
-        // ...existing code...
       if (tryDirectManipulation(foundFeat, willBeSelected)) {
         console.log("Using direct geometry manipulation");
         isDirectManipulation = true;
@@ -440,7 +591,9 @@ function initGlobe() {
         
         // 更新状态
         selectedFeature.__selected = false;
+        selectedFeature.__hover = false; // Ensure hover is false
         selectedFeature = null;
+        if (hoverFeature === prevSelected) hoverFeature = null;
         
         // 同时启动高度和颜色动画
         startAltitudeTransition(prevSelected, false);
@@ -451,6 +604,45 @@ function initGlobe() {
         Globe.polygonsData(countries.features);
         applyPolygonMaterialSettingsWithPolling();
       }
+    }
+  });
+
+  // Pointer move hover detection (throttled)
+  let lastHoverTs = 0;
+  renderer.domElement.addEventListener('pointermove', (evt) => {
+    const now = Date.now();
+    if (now - lastHoverTs < 40) return; // ~25fps hover updates
+    lastHoverTs = now;
+    if (!globeMesh) return;
+    const rect = renderer.domElement.getBoundingClientRect();
+    mouseCoords.x = ((evt.clientX - rect.left) / rect.width) * 2 - 1;
+    mouseCoords.y = -((evt.clientY - rect.top) / rect.height) * 2 + 1;
+    raycaster.setFromCamera(mouseCoords, camera);
+    const intersects = raycaster.intersectObject(globeMesh, true);
+    if (!intersects.length) {
+      if (hoverFeature) {
+        hoverFeature.__hover = false;
+        hoverFeature = null;
+        Globe.polygonsData(countries.features);
+      }
+      return;
+    }
+    const ptWorld = intersects[0].point.clone();
+    const ptLocal = ptWorld.clone();
+    globeMesh.worldToLocal(ptLocal);
+    const r = ptLocal.length();
+    const lat = (Math.asin(ptLocal.y / r) * 180) / Math.PI;
+    const lon = (-Math.atan2(ptLocal.z, ptLocal.x) * 180) / Math.PI;
+    const feat = findFeatureAt(lon, lat);
+    if (feat !== hoverFeature) {
+      if (hoverFeature) hoverFeature.__hover = false;
+      if (feat && !feat.__selected) {
+        feat.__hover = true;
+        hoverFeature = feat;
+      } else {
+        hoverFeature = null;
+      }
+      Globe.polygonsData(countries.features);
     }
   });
 
@@ -556,7 +748,7 @@ function initGlobe() {
     // 深色内核 + 更强发光
     globeMaterialOverride.color = new Color(0x0b1224);
     globeMaterialOverride.emissive = new Color(0x0d4bff);
-    globeMaterialOverride.emissiveIntensity = 0.2; // reduce core emissive brightness
+    globeMaterialOverride.emissiveIntensity = 0.1; // reduce core emissive brightness further
     globeMaterialOverride.metalness = 0.6;
     globeMaterialOverride.roughness = 0.12;
     globeMaterialOverride.clearcoat = 0.8;
@@ -642,10 +834,14 @@ function initGlobe() {
             m.depthTest = true;
             // If this mesh is a polygon cap/side, make transparent and avoid writing depth so back lines remain visible
             try {
-              if (m.userData && m.userData.__globeObjType === 'polygon' || c.__globeObjType === 'polygon') {
-                m.transparent = true;
-                m.depthWrite = false;
-              }
+                if ((m.userData && m.userData.__globeObjType === 'polygon') || c.__globeObjType === 'polygon') {
+                  m.transparent = true;
+                  if (c.__data && (c.__data.__selected || c.__data.__hover)) {
+                    m.depthWrite = false;
+                  } else {
+                    m.depthWrite = true;
+                  }
+                }
             } catch (e) {}
           } catch (e) {
             // ignore materials that do not support these props
@@ -673,6 +869,12 @@ function onWindowResize() {
   renderer.setSize(window.innerWidth, window.innerHeight);
   if (composer) composer.setSize(window.innerWidth, window.innerHeight);
   if (bloomPass) bloomPass.setSize(window.innerWidth, window.innerHeight);
+  
+  // Update resolution for Fat Lines
+  const lines = scene.getObjectByName('neonCountryOutlines');
+  if (lines && lines.material && lines.material.resolution) {
+    lines.material.resolution.set(window.innerWidth, window.innerHeight);
+  }
 }
 
 // 尝试直接操作几何体实现立即响应
@@ -728,26 +930,48 @@ function tryDirectManipulation(feature, toSelected) {
 // 颜色过渡辅助函数
 function startColorTransition(feature, toSelected) {
   // Use a bright Cyber Blue/Cyan for selected state
-  // Unselected state is transparent but with same base color to avoid black fade-in
   const baseColor = "50, 220, 255";
   const selectedColor = `rgba(${baseColor}, 0.4)`;
-  const unselectedColor = `rgba(${baseColor}, 0.0)`;
+  const hoverColor = `rgba(${baseColor}, 0.15)`;
+  const transparentColor = `rgba(${baseColor}, 0.0)`;
   
-  const actualFromColor = toSelected ? unselectedColor : selectedColor;
-  const actualToColor = toSelected ? selectedColor : unselectedColor;
+  let fromColor, toColor;
+  
+  if (toSelected) {
+    // Selecting: Start from hover color (since we clicked it)
+    fromColor = hoverColor;
+    toColor = selectedColor;
+  } else {
+    // Deselecting: Start from selected color
+    fromColor = selectedColor;
+    // If we are still hovering (e.g. clicked to deselect), go to hover color
+    // Otherwise (e.g. clicked ocean), go to transparent
+    toColor = feature.__hover ? hoverColor : transparentColor;
+  }
   
   // 立即启动颜色动画，不再延迟
   colorTransition.isAnimating = true;
   colorTransition.startTime = Date.now();
-  colorTransition.fromColor = actualFromColor;
-  colorTransition.toColor = actualToColor;
+  colorTransition.fromColor = fromColor;
+  colorTransition.toColor = toColor;
   colorTransition.targetFeature = feature;
 }
 
 // 高度过渡辅助函数
 function startAltitudeTransition(feature, toSelected) {
-  const fromAltitude = toSelected ? 0.01 : 0.06;  // 起始高度：选中从0.01开始
-  const toAltitude = toSelected ? 0.06 : 0.01;    // 目标高度：取消选中回到0.01
+  let fromAltitude, toAltitude;
+  
+  if (toSelected) {
+    // Selecting: Start from hover height (0.003) if we clicked it, go to selected height (0.06)
+    fromAltitude = 0.003; 
+    toAltitude = 0.06;
+  } else {
+    // Deselecting: Start from selected height (0.06)
+    fromAltitude = 0.06;
+    // If we are still hovering over it (e.g. clicked to deselect), go to hover height (0.003)
+    // Otherwise (e.g. clicked ocean), go to ground (0.0)
+    toAltitude = feature.__hover ? 0.003 : 0.0;
+  }
   
   console.log(`STARTING altitude animation NOW: ${fromAltitude} -> ${toAltitude} at:`, Date.now());
   
