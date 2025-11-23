@@ -51,6 +51,16 @@ let altitudeTransition = {
 let polygonMeshes = new Map(); // feature -> mesh
 let isDirectManipulation = false;
 
+// Minimalist style configuration constants
+const MIN_STYLE = {
+  background: 0xf9f8f5,
+  outlineColor: 0x0d2538, // dark navy for country outlines & globe edge
+  graticuleColor: 0xbfc5c9, // light grey grid lines
+  hoverFill: "rgba(13,37,56,0.08)",
+  selectFill: "rgba(13,37,56,0.18)",
+  transparent: "rgba(0,0,0,0)",
+};
+
 init();
 initGlobe();
 onWindowResize();
@@ -66,29 +76,16 @@ function init() {
 
   // Initialize scene, light
   scene = new Scene();
-  // Ambient similar to `src/index.js` for consistent lighting — increase to soften shadows
-  // Increased ambient light to reduce eye strain from high contrast
-  scene.add(new AmbientLight(0xbbbbbb, 0.15));
-  // Background matched to reference index
-  scene.background = new Color(0x040d21);
+  // Soft uniform ambient only – flat line-art look (no directional shading)
+  scene.add(new AmbientLight(0xffffff, 0.9));
+  scene.background = new Color(MIN_STYLE.background);
 
   // Initialize camera, light (match index.js approach)
   camera = new PerspectiveCamera();
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
 
-  // Main directional light (softened)
-  const dLight = new DirectionalLight(0xffffff, 0.2);
-  dLight.position.set(-800, 2000, 400);
-  camera.add(dLight);
-  // Secondary directional light (reduced intensity)
-  const dLight1 = new DirectionalLight(0x7982f6, 0.2);
-  dLight1.position.set(-200, 500, 200);
-  camera.add(dLight1);
-  // Fill point light softened to reduce harsh specular spots
-  const dLight2 = new PointLight(0x8566cc, 0.1);
-  dLight2.position.set(-200, 500, 200);
-  camera.add(dLight2);
+  // Remove directional/point lights for flat appearance
 
   camera.position.z = 400;
   camera.position.x = 0;
@@ -96,8 +93,7 @@ function init() {
 
   scene.add(camera);
 
-  // Add starfield background
-  createStarfield();
+  // Starfield removed for minimalist style
 
   // Additional effects
   // Use a less aggressive fog so the globe is not immediately obscured
@@ -124,16 +120,8 @@ function init() {
   controls.minPolarAngle = 0;
   controls.maxPolarAngle = Math.PI;
 
-  // Postprocessing: composer + bloom
-  composer = new EffectComposer(renderer);
-  const renderPass = new RenderPass(scene, camera);
-  renderPass.clear = true; // Explicitly ensure clearing to prevent trails/ghosting
-  composer.addPass(renderPass);
-  bloomPass = new UnrealBloomPass(new Vector3(window.innerWidth, window.innerHeight), 0.75, 0.45, 0.1);
-  bloomPass.threshold = 0.25; // raise threshold to limit bloom to very bright areas only
-  bloomPass.strength = 0.3; // reduced bloom intensity significantly to reduce glare
-  bloomPass.radius = 0.5; // softer bloom spread
-  composer.addPass(bloomPass);
+  // Remove bloom post-processing for clean lines
+  composer = null;
 
   window.addEventListener("resize", onWindowResize, false);
 }
@@ -169,40 +157,9 @@ function applyPolygonMaterialSettings() {
               m.polygonOffsetUnits = -1.0;
             }
 
-            // Apply fluorescent glow effect to selected country
-            let targetIntensity = 0.0;
-            if (c.__data && c.__data.__selected) targetIntensity = 0.8; // Reduced from 1.2 for comfort
-            
-            // If animating, interpolate emissive intensity to prevent flicker
-            if (colorTransition.isAnimating && c.__data === colorTransition.targetFeature) {
-               const elapsed = Date.now() - colorTransition.startTime;
-               const progress = Math.min(elapsed / colorTransition.duration, 1);
-               // Use same easing as color
-               const eased = progress < 0.5 ? 4 * progress * progress * progress : 1 - Math.pow(-2 * progress + 2, 3) / 2;
-               
-               if (c.__data.__selected) {
-                 // Fading IN: 0.0 -> 0.8
-                 m.emissiveIntensity = 0.0 + (0.8 - 0.0) * eased;
-               } else {
-                 // Fading OUT: 0.8 -> 0.0
-                 m.emissiveIntensity = 0.8 - (0.8 - 0.0) * eased;
-               }
-               
-               // Ensure emissive color is set to match the fading color
-               if (m.color) m.emissive.copy(m.color);
-               // Ensure opacity matches the fade (though polygonCapColor handles this mostly)
-               // m.opacity = ... (handled by color alpha)
-               
-            } else {
-               // Static state
-               m.emissiveIntensity = targetIntensity;
-               if (targetIntensity > 0 && m.color) {
-                 m.emissive.copy(m.color);
-                 m.opacity = 0.4;
-               } else {
-                 m.emissive.setHex(0x000000);
-               }
-            }
+            // Emissive glow removed for minimalist style
+            m.emissiveIntensity = 0.0;
+            m.emissive.setHex(0x000000);
           } catch (e) {}
         });
         // render polygons before lines but after globe sphere
@@ -292,14 +249,14 @@ function buildNeonCountryOutlines({ attachToInternal = false } = {}) {
   geo.setPositions(positions);
   
   const mat = new LineMaterial({
-    color: 0x44aadd, // slightly softer blue
-    linewidth: 2.5, // Physical width in pixels
+    color: MIN_STYLE.outlineColor, // Dark navy
+    linewidth: 2.0, // Slightly thinner for line-art
     resolution: new Vector2(window.innerWidth, window.innerHeight), // Necessary for LineMaterial
     dashed: false,
     alphaToCoverage: false, // Disable to prevent artifacts (black lines) inside the fat lines
     worldUnits: false,
     transparent: true,
-    opacity: 0.5, // reduced opacity to blend better
+    opacity: 0.9, // Solid lines
     blending: NormalBlending,
     depthTest: true,
     depthWrite: false,
@@ -309,42 +266,7 @@ function buildNeonCountryOutlines({ attachToInternal = false } = {}) {
   });
 
   // Inject custom shader logic for edge fading (Fresnel effect)
-  mat.onBeforeCompile = (shader) => {
-    shader.vertexShader = `
-      varying float vDot;
-      ${shader.vertexShader}
-    `.replace(
-      '#include <fog_vertex>',
-      `
-      #include <fog_vertex>
-      // Calculate view-dependent fade based on normal of the segment center
-      vec3 centerPos = (instanceStart + instanceEnd) * 0.5;
-      vec3 normal = normalize(centerPos);
-      vec3 transformedNormal = normalize(normalMatrix * normal);
-      vec4 mvPositionCenter = modelViewMatrix * vec4(centerPos, 1.0);
-      vec3 viewDir = normalize(-mvPositionCenter.xyz);
-      vDot = dot(transformedNormal, viewDir);
-      `
-    );
-    shader.fragmentShader = `
-      varying float vDot;
-      ${shader.fragmentShader}
-    `.replace(
-      '#include <fog_fragment>',
-      `
-      #include <fog_fragment>
-      float front = smoothstep(0.05, 0.55, vDot);
-      float fade;
-      if (vDot >= 0.0) {
-        fade = front;
-      } else {
-        float backSuppression = smoothstep(-0.2, 0.0, vDot);
-        fade = backSuppression * 0.15; // retain minimal horizon hint
-      }
-      gl_FragColor.a *= fade;
-      `
-    );
-  };
+  // Remove Fresnel fade – consistent stroke visibility
 
   const lines = new LineSegments2(geo, mat);
   lines.renderOrder = 120;
@@ -369,38 +291,66 @@ function buildNeonCountryOutlines({ attachToInternal = false } = {}) {
 }
 
 // Create a starfield background
-function createStarfield() {
-  const vertices = [];
-  const count = 3000;
-  for (let i = 0; i < count; i++) {
-    // Random positions in a large cube
-    const x = (Math.random() - 0.5) * 4000;
-    const y = (Math.random() - 0.5) * 4000;
-    const z = (Math.random() - 0.5) * 4000;
-    // Avoid placing stars too close to the center (globe)
-    if (Math.abs(x) < 500 && Math.abs(y) < 500 && Math.abs(z) < 500) {
-      i--;
-      continue;
+// Starfield removed – function stub retained (no-op)
+function createStarfield() {}
+
+// Build graticule (meridians & parallels) for minimalist reference lines
+function buildGraticule() {
+  const baseRadius = 100;
+  const linesPositions = [];
+  function pushLine(points) {
+    for (let i = 0; i < points.length - 1; i++) {
+      const a = points[i];
+      const b = points[i + 1];
+      linesPositions.push(a.x, a.y, a.z, b.x, b.y, b.z);
     }
-    vertices.push(x, y, z);
   }
-  
-  const geometry = new BufferGeometry();
-  geometry.setAttribute('position', new Float32BufferAttribute(vertices, 3));
-  
-  // Simple white points
-  const material = new PointsMaterial({ 
-    color: 0x88ccff, // slight blue tint
-    size: 1.5, // smaller stars
-    sizeAttenuation: true,
-    transparent: true, 
-    opacity: 0.3, // reduced opacity for less visual noise
-    blending: AdditiveBlending
+  // Parallels (exclude poles for clarity)
+  for (let lat = -80; lat <= 80; lat += 20) {
+    const ring = [];
+    const latRad = lat * Math.PI / 180;
+    for (let lon = -180; lon <= 180; lon += 5) {
+      const lonRad = -lon * Math.PI / 180;
+      const cosLat = Math.cos(latRad);
+      ring.push(new Vector3(
+        baseRadius * cosLat * Math.cos(lonRad),
+        baseRadius * Math.sin(latRad),
+        baseRadius * cosLat * Math.sin(lonRad)
+      ));
+    }
+    pushLine(ring);
+  }
+  // Meridians
+  for (let lon = -180; lon <= 160; lon += 20) {
+    const meridian = [];
+    const lonRad = -lon * Math.PI / 180;
+    for (let lat = -90; lat <= 90; lat += 5) {
+      const latRad = lat * Math.PI / 180;
+      const cosLat = Math.cos(latRad);
+      meridian.push(new Vector3(
+        baseRadius * cosLat * Math.cos(lonRad),
+        baseRadius * Math.sin(latRad),
+        baseRadius * cosLat * Math.sin(lonRad)
+      ));
+    }
+    pushLine(meridian);
+  }
+  if (!linesPositions.length) return;
+  const geo = new LineSegmentsGeometry();
+  geo.setPositions(linesPositions);
+  const mat = new LineMaterial({
+    color: MIN_STYLE.graticuleColor,
+    linewidth: 1.2,
+    resolution: new Vector2(window.innerWidth, window.innerHeight),
+    transparent: true,
+    opacity: 0.9,
+    depthWrite: false,
+    depthTest: true
   });
-  
-  const stars = new Points(geometry, material);
-  stars.name = 'starfield';
-  scene.add(stars);
+  const grid = new LineSegments2(geo, mat);
+  grid.renderOrder = 5;
+  grid.name = 'graticuleLines';
+  scene.add(grid);
 }
 
 // SECTION Globe
@@ -468,10 +418,10 @@ function initGlobe() {
           return interpolateColor(colorTransition.fromColor, colorTransition.toColor, progress);
         }
       }
-      // Static state
-      if (feat.__selected) return "rgba(50, 220, 255, 0.4)";
-      if (feat.__hover) return "rgba(50, 220, 255, 0.15)"; // faint hover fill
-      return "rgba(0,0,0,0)";
+      // Static minimalist state
+      if (feat.__selected) return MIN_STYLE.selectFill;
+      if (feat.__hover) return MIN_STYLE.hoverFill;
+      return MIN_STYLE.transparent;
     })
     .polygonSideColor(() => "rgba(0,0,0,0)")
     // 边线：默认较细，可在选中时加强
@@ -740,47 +690,25 @@ function initGlobe() {
   // Globe.polygonAltitude((feat) => (feat && feat.__selected ? s.altitude.raised : s.altitude.normal)); // 移除重复设置
   // Globe.polygonCapColor((feat) => (feat && feat.__selected ? s.raised : s.land)); // 移除重复设置，使用前面的颜色过渡逻辑
   Globe.polygonSideColor(() => s.side);
-  Globe.polygonStrokeColor(() => s.stroke);
+  Globe.polygonStrokeColor(() => MIN_STYLE.outlineColor);
 
   // --- 科技蓝发光风格材质 ---
   try {
     const globeMaterialOverride = Globe.globeMaterial();
-    // 深色内核 + 更强发光
-    globeMaterialOverride.color = new Color(0x0b1224);
-    globeMaterialOverride.emissive = new Color(0x0d4bff);
-    globeMaterialOverride.emissiveIntensity = 0.1; // reduce core emissive brightness further
-    globeMaterialOverride.metalness = 0.6;
-    globeMaterialOverride.roughness = 0.12;
-    globeMaterialOverride.clearcoat = 0.8;
-    globeMaterialOverride.clearcoatRoughness = 0.08;
-    globeMaterialOverride.transparent = true;
-    globeMaterialOverride.opacity = 0.85;
-    // Atmosphere tuned for bloom
-    Globe.showAtmosphere(true);
-    Globe.atmosphereColor("#0d4bff"); // darker atmosphere color
-    Globe.atmosphereAltitude(0.15); // slightly reduced altitude
+    // Flat light surface – nearly white, no emissive
+    globeMaterialOverride.color = new Color(0xfaf9f6);
+    globeMaterialOverride.emissive = new Color(0x000000);
+    globeMaterialOverride.emissiveIntensity = 0.0;
+    globeMaterialOverride.metalness = 0.0;
+    globeMaterialOverride.roughness = 1.0;
+    globeMaterialOverride.clearcoat = 0.0;
+    globeMaterialOverride.transparent = false;
+    Globe.showAtmosphere(false); // remove glow shell/atmosphere look
   } catch (e) {}
 
   scene.add(Globe);
 
-  // Outer glow shell slightly larger sphere
-  if (!globeMesh) {
-    // Attempt to locate after initial add
-    scene.traverse((obj) => { if (obj && obj.__globeObjType === 'globe') globeMesh = obj; });
-  }
-  const baseRadius = 100; // three-globe default radius assumption
-  const glowGeo = new SphereGeometry(baseRadius * 1.025, 64, 64);
-  const glowMat = new MeshBasicMaterial({
-    color: 0x1c6fd6, // deeper blue
-    transparent: true,
-    opacity: 0.05, // reduced glow shell opacity
-    blending: AdditiveBlending,
-    depthWrite: false
-  });
-  const glowShell = new Mesh(glowGeo, glowMat);
-  glowShell.name = 'glowShell';
-  glowShell.renderOrder = 15;
-  scene.add(glowShell);
+  // Glow shell removed
 
   // Removed early build; will build after globe ready to follow initial animation
   // Debug log to confirm globe was added
@@ -797,6 +725,7 @@ function initGlobe() {
       if (existing) existing.parent.remove(existing);
       // Rebuild outlines attached to Globe
       buildNeonCountryOutlines();
+      buildGraticule();
     });
   } else {
     // Fallback: schedule polling & delayed outline build
@@ -805,6 +734,7 @@ function initGlobe() {
       const existing = Globe.getObjectByName('neonCountryOutlines');
       if (existing) existing.parent.remove(existing);
       buildNeonCountryOutlines();
+      buildGraticule();
     }, 300);
   }
 
@@ -929,11 +859,11 @@ function tryDirectManipulation(feature, toSelected) {
 
 // 颜色过渡辅助函数
 function startColorTransition(feature, toSelected) {
-  // Use a bright Cyber Blue/Cyan for selected state
-  const baseColor = "50, 220, 255";
-  const selectedColor = `rgba(${baseColor}, 0.4)`;
-  const hoverColor = `rgba(${baseColor}, 0.15)`;
-  const transparentColor = `rgba(${baseColor}, 0.0)`;
+  // Minimalist navy scheme
+  const baseColor = "13,37,86"; // dark navy-ish
+  const selectedColor = MIN_STYLE.selectFill;
+  const hoverColor = MIN_STYLE.hoverFill;
+  const transparentColor = MIN_STYLE.transparent;
   
   let fromColor, toColor;
   
