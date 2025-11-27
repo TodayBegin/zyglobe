@@ -13,6 +13,21 @@
     </style>
   </head>
   <body>
+    <div id="searchPanel" style="position:fixed;bottom:16px;left:50%;transform:translateX(-50%);display:flex;gap:8px;align-items:center;font-family:system-ui,Arial,sans-serif;background:#ffffffee;padding:10px 16px;border:1px solid #d0d6db;border-radius:10px;box-shadow:0 3px 10px rgba(0,0,0,0.10);backdrop-filter:blur(6px);">
+      <div style="position:relative;">
+        <input id="metricInput" type="text" placeholder="搜索指标，如 石油 / 贸易 / 城镇化…" style="width:320px;padding:8px 10px;border:1px solid #c3c9ce;border-radius:6px;font-size:14px;" autocomplete="off" />
+        <div id="metricSuggestions" style="position:absolute;left:0;right:0;bottom:105%;max-height:220px;overflow-y:auto;background:#fff;border:1px solid #c3c9ce;border-radius:6px;margin-bottom:4px;box-shadow:0 -3px 8px rgba(0,0,0,0.12);font-size:13px;z-index:20;display:none;"></div>
+      </div>
+      <button id="metricSearchBtn" style="padding:8px 16px;font-size:14px;background:#0d2538;color:#fff;border:0;border-radius:6px;cursor:pointer;">搜索</button>
+    </div>
+
+
+    
+    <div id="infoPanel" style="position:fixed;top:16px;left:50%;transform:translateX(-50%);min-width:260px;padding:14px 18px;font-family:system-ui,Arial,sans-serif;background:#ffffffee;border:1px solid #d0d6db;border-radius:12px;box-shadow:0 3px 12px rgba(0,0,0,0.12);backdrop-filter:blur(8px);color:#0d2538;font-size:14px;line-height:1.5;text-align:center;">
+      <div id="infoTitle" style="font-weight:600;margin-bottom:6px;">未加载任何指标</div>
+      <div id="infoContent">使用底部搜索：输入 oil / gdp / population 并点击加载</div>
+      <div id="infoSource" style="margin-top:8px;font-size:11px;color:#506273;"></div>
+    </div>
     <script src="./main.js"></script>
   </body>
 </html>

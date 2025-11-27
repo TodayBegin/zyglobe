@@ -1,0 +1,21 @@
+{
+  "meta": {
+    "name": "Crude Oil Exports 2024",
+    "nameZh": "原油出口量 (2024)",
+    "unit": "thousand_barrels_per_day",
+    "description": "Crude oil exports in thousand barrels per day (approx., demo data)",
+    "lastUpdated": "2024-01-01",
+    "source": [
+      "EIA / OPEC (demo placeholder)"
+    ]
+  },
+  "data": {
+    "SA": 7200,
+    "RU": 4600,
+    "IQ": 3800,
+    "AE": 3100,
+    "KW": 2200,
+    "US": 2900,
+    "CN": 600
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "meta": {
+    "name": "Total Imports 2024",
+    "nameZh": "货物和服务进口总额 (2024)",
+    "unit": "billion_usd_nominal",
+    "description": "Gross imports of goods and services in current US dollars (approx., demo data)",
+    "lastUpdated": "2024-01-01",
+    "source": [
+      "World Bank WDI (demo placeholder)"
+    ]
+  },
+  "data": {
+    "CN": 2780,
+    "US": 3200,
+    "DE": 1650,
+    "JP": 780,
+    "GB": 810,
+    "FR": 790
+  }
+}

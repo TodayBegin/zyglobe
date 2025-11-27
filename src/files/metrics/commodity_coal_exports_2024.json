@@ -1,0 +1,20 @@
+{
+  "meta": {
+    "name": "Coal Exports 2024",
+    "nameZh": "煤炭出口量 (2024)",
+    "unit": "million_tonnes",
+    "description": "Coal exports in million tonnes (approx., demo data)",
+    "lastUpdated": "2024-01-01",
+    "source": [
+      "IEA (demo placeholder)"
+    ]
+  },
+  "data": {
+    "AU": 410,
+    "ID": 380,
+    "RU": 220,
+    "US": 70,
+    "CA": 35,
+    "ZA": 75
+  }
+}

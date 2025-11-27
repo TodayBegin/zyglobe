@@ -41,6 +41,59 @@ const MIN_STYLE = {
 };
 const OUTLINE_FADE = { start: 0.02, end: 0.08 }; // country outline / selected outline fade band
 const GRATICULE_FADE = { start: 0.05, end: 0.15 }; // graticule fade band
+// Gamma for perceptual linear grayscale mapping (display gamma ≈2.2)
+const DISPLAY_GAMMA = 2.2;
+
+// Metric state
+let currentMetric = null; // e.g. 'oil_production_2024'
+let metricMaxValue = 0; // max numeric for normalization
+let metricLoaded = false;
+let metricMeta = null; // store meta info (unit, source)
+let metricNormalizationMode = 'linear'; // 'linear' or 'log'
+
+// Daily query limit per browser (approximate per-user limit)
+const DAILY_QUERY_LIMIT = 500;
+
+// Metrics index loaded at startup
+let METRICS_INDEX = null; // will hold parsed metrics_index.json
+let COUNTRY_NAMES_ZH = null; // ISO -> Chinese name mapping
+let WAREHOUSE_CSV = null; // parsed warehouse: { isoSet, headers, metrics, dataByISO }
+
+// Map metric keys to file names & normalization
+const METRIC_DEFS = {
+  oil_production_2024: { file: 'metrics/oil_production_2024.json', norm: 'linear', title: 'Oil Production 2024', label: '石油产量', unitFallback: '千桶/日' },
+  gdp_2024: { file: 'metrics/gdp_2024.json', norm: 'log', title: 'GDP 2024', label: 'GDP', unitFallback: '十亿美元' },
+  population_2024: { file: 'metrics/population_2024.json', norm: 'log', title: 'Population 2024', label: '人口', unitFallback: '人' },
+  trade_exports_2024: { file: 'metrics/trade_exports_2024.json', norm: 'log', title: 'Total Exports 2024', label: '出口贸易额总', unitFallback: '十亿美元' },
+  trade_imports_2024: { file: 'metrics/trade_imports_2024.json', norm: 'log', title: 'Total Imports 2024', label: '进口贸易额总', unitFallback: '十亿美元' },
+  commodity_oil_exports_2024: { file: 'metrics/commodity_oil_exports_2024.json', norm: 'log', title: 'Crude Oil Exports 2024', label: '原油出口量', unitFallback: '千桶/日' },
+  commodity_natural_gas_exports_2024: { file: 'metrics/commodity_natural_gas_exports_2024.json', norm: 'log', title: 'Natural Gas Exports 2024', label: '天然气出口量', unitFallback: '十亿立方米' },
+  commodity_coal_exports_2024: { file: 'metrics/commodity_coal_exports_2024.json', norm: 'log', title: 'Coal Exports 2024', label: '煤炭出口量', unitFallback: '百万吨' },
+  electricity_consumption_2024: { file: 'metrics/electricity_consumption_2024.json', norm: 'log', title: 'Electricity Consumption 2024', label: '电力消耗量', unitFallback: '十亿千瓦时' },
+  forest_area_share_2024: { file: 'metrics/forest_area_share_2024.json', norm: 'linear', title: 'Forest Area Share 2024', label: '森林覆盖率', unitFallback: '土地面积百分比' },
+  urbanization_rate_2024: { file: 'metrics/urbanization_rate_2024.json', norm: 'linear', title: 'Urbanization Rate 2024', label: '城镇化率', unitFallback: '人口百分比' },
+  country_names: { file: 'metrics/country_names.json', norm: 'linear', title: 'Country Names', label: '国家名称', unitFallback: 'label_only' }
+};
+
+// Keyword mapping (lowercase substring -> metric key)
+const METRIC_KEYWORDS = [
+  { match: ['oil','石油','产量'], key: 'oil_production_2024' },
+  { match: ['gdp','国内生产总值'], key: 'gdp_2024' },
+  { match: ['population','人口'], key: 'population_2024' }
+];
+
+// Unit translations (basic)
+const UNIT_ZH = {
+  'thousand_barrels_per_day': '千桶/日',
+  'billion_usd_nominal': '十亿美元',
+  'persons': '人',
+  'billion_cubic_meters': '十亿立方米',
+  'million_tonnes': '百万吨',
+  'billion_kwh': '十亿千瓦时',
+  'percent_of_land_area': '土地面积百分比',
+  'percent_of_population': '人口百分比',
+  'label_only': ''
+};
 
 init();
 initGlobe();
@@ -100,6 +153,76 @@ function init() {
   // No post-processing used
 
   window.addEventListener("resize", onWindowResize, false);
+
+  // Enable dragging of the info panel (top-right data card)
+  setupInfoPanelDrag();
+}
+
+// Stable drag handler for the info panel using absolute positioning
+function setupInfoPanelDrag() {
+  const panel = document.getElementById('infoPanel');
+  if (!panel) return;
+
+  let isDragging = false;
+  let startX = 0;
+  let startY = 0;
+  let startLeft = 0;
+  let startTop = 0;
+
+  const header = document.getElementById('infoTitle') || panel;
+
+  const onMouseDown = (e) => {
+    if (e.button !== 0) return;
+    isDragging = true;
+    startX = e.clientX;
+    startY = e.clientY;
+    const rect = panel.getBoundingClientRect();
+    // First drag: remove transform and switch to absolute left/top to avoid snapping
+    if (panel.style.position !== 'absolute') {
+      panel.style.position = 'absolute';
+      panel.style.left = `${rect.left}px`;
+      panel.style.top = `${rect.top}px`;
+      panel.style.right = 'auto';
+      panel.style.bottom = 'auto';
+      panel.style.transform = 'none';
+    }
+    startLeft = rect.left;
+    startTop = rect.top;
+    document.addEventListener('mousemove', onMouseMove);
+    document.addEventListener('mouseup', onMouseUp);
+    e.preventDefault();
+  };
+
+  const onMouseMove = (e) => {
+    if (!isDragging) return;
+    const dx = e.clientX - startX;
+    const dy = e.clientY - startY;
+
+    let newLeft = startLeft + dx;
+    let newTop = startTop + dy;
+
+    const maxLeft = window.innerWidth - panel.offsetWidth;
+    const maxTop = window.innerHeight - panel.offsetHeight;
+    if (newLeft < 0) newLeft = 0;
+    if (newTop < 0) newTop = 0;
+    if (newLeft > maxLeft) newLeft = maxLeft;
+    if (newTop > maxTop) newTop = maxTop;
+
+    panel.style.left = `${newLeft}px`;
+    panel.style.top = `${newTop}px`;
+    panel.style.right = 'auto';
+    panel.style.bottom = 'auto';
+  };
+
+  const onMouseUp = () => {
+    if (!isDragging) return;
+    isDragging = false;
+    document.removeEventListener('mousemove', onMouseMove);
+    document.removeEventListener('mouseup', onMouseUp);
+  };
+
+  header.style.cursor = 'move';
+  header.addEventListener('mousedown', onMouseDown);
 }
 
 // Ensure polygon materials stay transparent & ordered
@@ -364,6 +487,7 @@ function initGlobe() {
     })
     // 不渲染填充与侧面，仅渲染边线（stroke）
     .polygonCapColor((feat) => {
+      // Animated transition (selection/deselection) still respected
       if (colorTransition.isAnimating && feat === colorTransition.targetFeature) {
         const progress = computeColorProgress();
         if (progress >= 1) {
@@ -372,7 +496,21 @@ function initGlobe() {
           return interpolateColor(colorTransition.fromColor, colorTransition.toColor, progress);
         }
       }
-      // Static minimalist state
+      // If metric data loaded, apply gamma-corrected grayscale
+      if (metricLoaded && typeof feat.__metricValue === 'number') {
+        const t = computeNormalizedMetric(feat.__metricValue);
+        const brightnessRaw = 1 - t; // darkness increases with t
+        const encodedBrightness = Math.pow(brightnessRaw, 1 / DISPLAY_GAMMA);
+        // Map to limited range to avoid pure black/white extremes for readability.
+        const minG = 28;   // darkest (high production)
+        const maxG = 235;  // lightest (low production)
+        const g = Math.round(encodedBrightness * (maxG - minG) + minG);
+        // Alpha adjustments: selected > hover > normal
+        let alpha;
+        if (feat.__selected) alpha = 0.90; else if (feat.__hover) alpha = 0.60; else alpha = 0.75;
+        return `rgba(${g},${g},${g},${alpha.toFixed(2)})`;
+      }
+      // Fallback (no data): keep previous minimalist interaction coloring
       if (feat.__selected) return MIN_STYLE.selectFill;
       if (feat.__hover) return MIN_STYLE.hoverFill;
       return MIN_STYLE.transparent;
@@ -419,7 +557,21 @@ function initGlobe() {
     const intersects = raycaster.intersectObject(globeMesh, true);
     // eslint-disable-next-line no-console
     // intersects length: debug removed
-    if (!intersects.length) return;
+    if (!intersects.length) {
+      // 点击到完全无交点区域（如画布空白），清除标签
+      if (selectedFeature) {
+        selectedFeature.__selected = false;
+        selectedFeature.__hover = false;
+        selectedFeature = null;
+        if (hoverFeature) hoverFeature.__hover = false;
+        hoverFeature = null;
+        removeSelectedOutline();
+        updateInfoPanel(null);
+        Globe.polygonsData(countries.features);
+        applyPolygonMaterialSettingsWithPolling();
+      }
+      return;
+    }
 
     // Intersection point is in world coordinates; convert to globe local space
     const ptWorld = intersects[0].point.clone();
@@ -438,50 +590,41 @@ function initGlobe() {
       // eslint-disable-next-line no-console
       // feature found
       
-      // 清除之前选中的国家
+      // 清除之前选中的国家（如果点击的是不同国家）
       if (selectedFeature && selectedFeature !== foundFeat) {
         selectedFeature.__selected = false;
         selectedFeature.__hover = false; // Ensure old selection is not hovered
-        
         // Old selection deselects
         startColorTransition(selectedFeature, false);
       }
-      
-      // 更新选中状态
-      const willBeSelected = !foundFeat.__selected;
-      foundFeat.__selected = willBeSelected;
-      selectedFeature = willBeSelected ? foundFeat : null;
-      
-      // Update hover state based on selection
-      if (willBeSelected) {
+
+      // 如果再次点击同一个已选中国家：保持选中状态，仅刷新面板
+      if (selectedFeature === foundFeat && foundFeat.__selected) {
+        // 确保选中样式存在
+        ensureSelectedOutline(foundFeat);
         foundFeat.__hover = false;
         if (hoverFeature === foundFeat) hoverFeature = null;
-        ensureSelectedOutline(foundFeat);
-      } else {
-        foundFeat.__hover = true;
-        hoverFeature = foundFeat;
-        removeSelectedOutline();
+        updateInfoPanel(foundFeat);
+        Globe.polygonsData(countries.features);
+        applyPolygonMaterialSettingsWithPolling();
+        return;
       }
-      
+
+      // 正常选择流程：将该国家标记为选中
+      const willBeSelected = true;
+      foundFeat.__selected = true;
+      selectedFeature = foundFeat;
+      foundFeat.__hover = false;
+      if (hoverFeature === foundFeat) hoverFeature = null;
+      ensureSelectedOutline(foundFeat);
+
       // 启动颜色动画
       startColorTransition(foundFeat, willBeSelected);
+      updateInfoPanel(selectedFeature); // update panel with new selection
       Globe.polygonsData(countries.features);
       applyPolygonMaterialSettingsWithPolling();
     } else {
-      // eslint-disable-next-line no-console
-      // ocean click
-      // 点击海洋时，清除所有选中的国家
-      if (selectedFeature) {
-        const prevSelected = selectedFeature;
-        prevSelected.__selected = false;
-        prevSelected.__hover = false;
-        selectedFeature = null;
-        if (hoverFeature === prevSelected) hoverFeature = null;
-        removeSelectedOutline();
-        startColorTransition(prevSelected, false);
-        Globe.polygonsData(countries.features);
-        applyPolygonMaterialSettingsWithPolling();
-      }
+      // ocean click: 不再特殊处理，这里不会进入（因为 findFeatureAt 返回 null 才会进入此分支）
     }
   });
 
@@ -612,12 +755,18 @@ function initGlobe() {
   if (typeof Globe.onGlobeReady === 'function') {
     Globe.onGlobeReady(() => {
       applyPolygonMaterialSettingsWithPolling(1000);
-      // Ensure any stale outlines are removed before rebuilding
       const existing = Globe.getObjectByName('neonCountryOutlines');
       if (existing) existing.parent.remove(existing);
-      // Rebuild outlines attached to Globe
       buildNeonCountryOutlines();
       buildGraticule();
+      // 默认加载“国家名称”数据，用于点击只展示国家名
+      loadCountryNamesZH();
+      loadMetricsIndex();
+      // 不占用每日查询次数
+      currentMetric = 'country_names';
+      metricLoaded = true;
+      metricMeta = { nameZh: '国家名称', unit: 'label_only', source: [], lastUpdated: '' };
+      updateInfoPanel(null);
     });
   } else {
     // Fallback: schedule polling & delayed outline build
@@ -627,6 +776,12 @@ function initGlobe() {
       if (existing) existing.parent.remove(existing);
       buildNeonCountryOutlines();
       buildGraticule();
+      loadCountryNamesZH();
+      loadMetricsIndex();
+      currentMetric = 'country_names';
+      metricLoaded = true;
+      metricMeta = { nameZh: '国家名称', unit: 'label_only', source: [], lastUpdated: '' };
+      updateInfoPanel(null);
     }, 300);
   }
 
@@ -806,6 +961,601 @@ function refreshPolygons() {
   cleanupAutoStrokeLines();
   if (selectedFeature) ensureSelectedOutline(selectedFeature);
   setTimeout(() => { applyPolygonMaterialSettings(); cleanupAutoStrokeLines(); }, 120);
+}
+
+// ========================= METRIC LOADER =========================
+function canLoadMetricToday() {
+  try {
+    const key = 'metric_query_counter_v1';
+    const today = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
+    const raw = localStorage.getItem(key);
+    let state = raw ? JSON.parse(raw) : { date: today, count: 0 };
+    if (state.date !== today) {
+      state = { date: today, count: 0 };
+    }
+    if (state.count >= DAILY_QUERY_LIMIT) {
+      return { ok: false, state };
+    }
+    state.count += 1;
+    localStorage.setItem(key, JSON.stringify(state));
+    return { ok: true, state };
+  } catch (e) {
+    // If localStorage is unavailable, do not block
+    return { ok: true, state: null };
+  }
+}
+
+async function loadMetric(metricKey) {
+  const def = METRIC_DEFS[metricKey];
+  if (!def) {
+    // Attempt warehouse-backed metric
+    await ensureWarehouseCSVLoaded();
+    const found = WAREHOUSE_CSV && WAREHOUSE_CSV.metrics && WAREHOUSE_CSV.metrics.find(m => m.key === metricKey);
+    if (!found) {
+      // eslint-disable-next-line no-console
+      console.warn('Unknown metric key:', metricKey);
+      return;
+    }
+    const quotaW = canLoadMetricToday();
+    if (!quotaW.ok) { alert('今日查询次数已达上限（50次），请明天再来。'); return; }
+    currentMetric = metricKey;
+    metricNormalizationMode = 'linear';
+    let maxV = 0;
+    countries.features.forEach(f => {
+      const v = getWarehouseMetricValue(f, metricKey);
+      if (typeof v === 'number') { f.__metricValue = v; if (v > maxV) maxV = v; } else { f.__metricValue = null; }
+    });
+    metricMaxValue = maxV;
+    metricLoaded = true;
+    metricMeta = { nameZh: found.nameZh || found.name || metricKey, unit: (found.unit || 'value'), source: ['各国数据2024年.csv'], lastUpdated: '' };
+    refreshPolygons();
+    updateInfoPanel(null);
+    return;
+  }
+
+  const quota = canLoadMetricToday();
+    if (!quota.ok) {
+      // 简单提示：今日查询次数已达上限
+      alert('今日查询次数已达上限（' + DAILY_QUERY_LIMIT + '次），请明天再来。');
+      return;
+    }
+
+  try {
+    // Route CSV-backed metrics through warehouse instead of fetching JSON
+    if (typeof def.file === 'string' && def.file.startsWith('csv:')) {
+      await ensureWarehouseCSVLoaded();
+      const quotaW = canLoadMetricToday();
+      if (!quotaW.ok) { alert('今日查询次数已达上限（' + DAILY_QUERY_LIMIT + '次），请明天再来。'); return; }
+      currentMetric = metricKey;
+      metricNormalizationMode = def.norm || 'linear';
+      let maxV = 0;
+      countries.features.forEach(f => {
+        const v = getWarehouseMetricValue(f, metricKey);
+        if (typeof v === 'number') { f.__metricValue = v; if (v > maxV) maxV = v; } else { f.__metricValue = null; }
+      });
+      metricMaxValue = maxV;
+      metricLoaded = true;
+      // Attempt to find matching warehouse metric for unit if available
+      let u = 'value';
+      if (WAREHOUSE_CSV && Array.isArray(WAREHOUSE_CSV.metrics)) {
+        const fm = WAREHOUSE_CSV.metrics.find(m => m.key === metricKey);
+        if (fm && fm.unit) u = fm.unit;
+      }
+      metricMeta = { nameZh: def.label || def.title || metricKey, unit: u, source: ['各国数据2024年.csv'], lastUpdated: '' };
+      refreshPolygons();
+      updateInfoPanel(null);
+      return;
+    }
+    const resp = await fetch('src/files/' + def.file);
+    if (!resp.ok) {
+      // eslint-disable-next-line no-console
+      console.warn('Failed to fetch metric file:', def.file, resp.status);
+      return;
+    }
+    const json = await resp.json();
+    const data = json.data || {};
+    metricMeta = json.meta || null;
+    currentMetric = metricKey;
+    metricNormalizationMode = def.norm || 'linear';
+    metricMaxValue = 0;
+    countries.features.forEach(f => {
+      const props = f.properties || {};
+      const code = props.ISO_A2 || props.ISO_A2_EH || props.ADM0_A3 || props.ADM0_A3_UN || props.GU_A3 || null;
+      const val = (code && Object.prototype.hasOwnProperty.call(data, code)) ? data[code] : null;
+      if (typeof val === 'number' && val > metricMaxValue) metricMaxValue = val;
+      f.__metricValue = (typeof val === 'number') ? val : null;
+    });
+    metricLoaded = true;
+    refreshPolygons();
+    updateInfoPanel(null);
+  } catch (e) {
+    // eslint-disable-next-line no-console
+    console.error('Error loading metric', metricKey, e);
+  }
+}
+
+function computeNormalizedMetric(raw) {
+  if (typeof raw !== 'number' || raw < 0 || metricMaxValue <= 0) return 0;
+  if (metricNormalizationMode === 'log') {
+    // log normalization: t = log(1+raw)/log(1+max)
+    return Math.log(1 + raw) / Math.log(1 + metricMaxValue);
+  }
+  return raw / metricMaxValue;
+}
+
+function getWarehouseMetricValue(feature, metricKey) {
+  if (!WAREHOUSE_CSV || !feature || !feature.properties) return null;
+  const iso = feature.properties.ISO_A2 || null;
+  if (!iso) return null;
+  const row = WAREHOUSE_CSV.dataByISO && WAREHOUSE_CSV.dataByISO[iso];
+  if (!row) return null;
+  const v = row[metricKey];
+  return typeof v === 'number' ? v : null;
+}
+
+function findMetricKeyFromQuery(q) {
+  const lower = q.toLowerCase();
+  for (const entry of METRIC_KEYWORDS) {
+    if (entry.match.some(m => lower.includes(m))) return entry.key;
+  }
+  return null;
+}
+
+// Try to load metrics index manifest (used by dynamic search suggestions)
+async function loadMetricsIndex() {
+  try {
+    const resp = await fetch('src/files/metrics_index.json');
+    if (!resp.ok) return;
+    const json = await resp.json();
+    METRICS_INDEX = json.metrics || [];
+    // Augment with CSV warehouse metrics
+    await ensureWarehouseCSVLoaded();
+    if (WAREHOUSE_CSV && Array.isArray(WAREHOUSE_CSV.metrics)) {
+      const existingKeys = new Set(METRICS_INDEX.map(m => m.key));
+      WAREHOUSE_CSV.metrics.forEach(m => { if (!existingKeys.has(m.key)) METRICS_INDEX.push(m); });
+    }
+  } catch (e) {
+    // ignore silently
+  }
+}
+
+// Load Chinese country names mapping
+async function loadCountryNamesZH() {
+  try {
+    const resp = await fetch('src/files/country_names_zh.json');
+    if (!resp.ok) return;
+    const json = await resp.json();
+    COUNTRY_NAMES_ZH = json.data || null;
+    // Uncomment for development to see which codes are missing Chinese names
+    // logMissingCountryNamesZH();
+  } catch (e) {
+    // ignore
+  }
+}
+
+// ========================= CSV WAREHOUSE LOADER =========================
+async function ensureWarehouseCSVLoaded() {
+  if (WAREHOUSE_CSV) return;
+  try {
+    const resp = await fetch('src/files/各国数据2024年.csv');
+    if (!resp.ok) return;
+    const text = await resp.text();
+    const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0);
+    if (lines.length < 2) return;
+    const header = parseCSVLine(lines[0]);
+    const rows = lines.slice(1).map(parseCSVLine);
+    // Build ISO code set from GeoJSON
+    const isoSet = new Set();
+    countries.features.forEach(f => { const p = f.properties; const iso = p && p.ISO_A2; if (iso && iso.length === 2) isoSet.add(iso); });
+    // Build ISO2/ISO3 sets and mapping from GeoJSON
+    const iso2Set = new Set();
+    const iso3To2 = {};
+    countries.features.forEach(f => {
+      const p = f.properties || {};
+      const iso2 = p.ISO_A2 || null;
+      const iso3 = p.ADM0_A3 || p.ADM0_A3_UN || p.GU_A3 || null;
+      if (iso2 && iso2.length === 2) iso2Set.add(iso2);
+      if (iso2 && iso3 && iso3.length === 3) iso3To2[iso3] = iso2;
+    });
+
+    // Auto-detect ISO column by sampling: prefer 2-letter codes, else 3-letter convertible
+    let isoCol = -1;
+    for (let i = 0; i < header.length; i++) {
+      let hits = 0;
+      for (let r = 0; r < Math.min(rows.length, 50); r++) {
+        const v = (rows[r][i] || '').trim().toUpperCase();
+        if (!v) continue;
+        if (v.length === 2) { if (iso2Set.has(v)) hits++; }
+        else if (v.length === 3) { if (iso3To2[v]) hits++; }
+      }
+      if (hits >= 10) { isoCol = i; break; }
+    }
+    if (isoCol < 0) isoCol = 1; // fallback to column B
+
+    // Detect Chinese name column: choose column with many Han chars
+    let nameCol = -1;
+    for (let i = 0; i < header.length; i++) {
+      if (i === isoCol) continue;
+      let hanHits = 0;
+      for (let r = 0; r < Math.min(rows.length, 50); r++) {
+        const v = (rows[r][i] || '');
+        if (/[\u4e00-\u9fff]/.test(v)) hanHits++;
+      }
+      if (hanHits >= 10) { nameCol = i; break; }
+    }
+    if (nameCol < 0) nameCol = 2; // fallback to column C
+    if (header.length <= isoCol) return;
+    // Build metrics list from headers excluding ISO column
+    const metricCols = [];
+    for (let i = 0; i < header.length; i++) {
+      if (i === isoCol || i === nameCol) continue;
+      if (i < 4) continue; // start from column E
+      const name = header[i].trim(); if (!name) continue;
+      // Extract unit from parentheses: support both Chinese （） and western ()
+      let unit = null;
+      const m = name.match(/[（(]([^（）()]{1,40})[）)]/);
+      if (m) {
+        unit = m[1].trim();
+        // Basic sanitation: drop trailing punctuation or overly generic words
+        if (!unit || unit.length > 40) unit = null;
+      }
+      // Use a stable column-index-based key to avoid losing non-ASCII characters
+      const key = 'col_' + i;
+      metricCols.push({ index: i, name, key, unit });
+    }
+    if (!metricCols.length) return;
+    // Data mapping
+    const dataByISO = {};
+    rows.forEach(r => {
+      const raw = (r[isoCol] || '').trim().toUpperCase();
+      if (!raw) return;
+      let iso = null;
+      if (raw.length === 2) { iso = raw; }
+      else if (raw.length === 3) { iso = iso3To2[raw] || null; }
+      if (!iso || !isoSet.has(iso)) return;
+      const obj = dataByISO[iso] || (dataByISO[iso] = {});
+      const nameZh = (r[nameCol] || '').trim();
+      if (nameZh) obj.__nameZh = nameZh;
+      metricCols.forEach(mc => {
+        const v = tryParseNumber(r[mc.index]);
+        if (v != null) obj[mc.key] = v;
+      });
+    });
+    const metricsIndex = metricCols.map(mc => ({ key: mc.key, name: mc.name, nameZh: mc.name, unit: mc.unit || null, file: 'csv:各国数据2024年.csv#' + mc.key, normalization: 'linear', description: '来自各国数据2024年.csv' }));
+    WAREHOUSE_CSV = { isoSet, headers: header, metrics: metricsIndex, dataByISO };
+    // eslint-disable-next-line no-console
+    console.log('CSV warehouse loaded: metrics =', metricsIndex.length);
+  } catch (e) {
+    // ignore
+  }
+}
+
+function parseCSVLine(line) {
+  const result = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') { cur += '"'; i++; } else { inQuotes = false; }
+      } else { cur += ch; }
+    } else {
+      if (ch === ',') { result.push(cur); cur = ''; }
+      else if (ch === '"') { inQuotes = true; }
+      else { cur += ch; }
+    }
+  }
+  result.push(cur);
+  return result;
+}
+
+function sanitizeMetricKey(name) {
+  // Preserve Unicode letters; collapse whitespace to underscores; limit length
+  const s = String(name).trim().replace(/[\s]+/g, '_');
+  return s.slice(0, 120);
+}
+
+function tryParseNumber(val) {
+  if (val == null) return null;
+  const s = String(val).trim().replace(/[,%\s,]/g, ''); // drop commas, spaces, percent signs
+  if (s === '') return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+
+// ========================= INFO PANEL RENDERING =========================
+function formatNumber(v) {
+  if (v == null) return '—';
+  return v.toLocaleString('en-US');
+}
+
+function deriveCountryName(f) {
+  if (!f || !f.properties) return '—';
+  const p = f.properties;
+  const iso = p.ISO_A2 || p.ISO_A2_EH || p.ADM0_A3 || p.GU_A3 || null;
+  // Prefer CSV-provided Chinese name if available
+  if (iso && WAREHOUSE_CSV && WAREHOUSE_CSV.dataByISO && WAREHOUSE_CSV.dataByISO[iso] && WAREHOUSE_CSV.dataByISO[iso].__nameZh) {
+    return WAREHOUSE_CSV.dataByISO[iso].__nameZh;
+  }
+  if (iso && COUNTRY_NAMES_ZH && COUNTRY_NAMES_ZH[iso]) return COUNTRY_NAMES_ZH[iso];
+  // Fallback to existing English properties
+  return p.ADMIN || p.NAME_LONG || p.NAME || p.BRK_NAME || p.FORMAL_EN || iso || '—';
+}
+
+// Dev helper: log ISO codes that are missing Chinese names
+function logMissingCountryNamesZH() {
+  if (!COUNTRY_NAMES_ZH) {
+    console.warn('COUNTRY_NAMES_ZH not loaded yet.');
+    return;
+  }
+  const missing = new Set();
+  countries.features.forEach(f => {
+    if (!f || !f.properties) return;
+    const p = f.properties;
+    const iso = p.ISO_A2 || p.ISO_A2_EH || p.ADM0_A3 || p.GU_A3 || null;
+    if (!iso) return;
+    if (!Object.prototype.hasOwnProperty.call(COUNTRY_NAMES_ZH, iso)) {
+      missing.add(iso);
+    }
+  });
+  if (missing.size === 0) {
+    console.log('All ISO codes in GeoJSON have Chinese names.');
+  } else {
+    console.warn('ISO codes missing Chinese names:', Array.from(missing).sort());
+  }
+}
+
+function updateInfoPanel(feature) {
+  const panel = document.getElementById('infoPanel');
+  if (!panel) return;
+  const titleEl = document.getElementById('infoTitle');
+  const contentEl = document.getElementById('infoContent');
+  const sourceEl = document.getElementById('infoSource');
+  const def = METRIC_DEFS[currentMetric] || null;
+  const unitRaw = metricMeta && metricMeta.unit ? metricMeta.unit : (def ? def.unitFallback : 'value');
+  const unit = UNIT_ZH[unitRaw] || unitRaw;
+  const label = def ? def.label : '数据';
+  if (!metricLoaded) {
+    titleEl.textContent = '国家名称';
+    contentEl.textContent = '点击一个国家，仅查看国家名称';
+    if (sourceEl) sourceEl.textContent = '';
+    return;
+  }
+  if (!feature) {
+    const metricTitle = (METRICS_INDEX && currentMetric) ? ( (METRICS_INDEX.find(m=>m.key===currentMetric) || {}).nameZh || (METRIC_DEFS[currentMetric] ? METRIC_DEFS[currentMetric].title : null) ) : (def ? def.title : 'Metric');
+    titleEl.textContent = metricTitle || (def ? def.title : 'Metric');
+    if (currentMetric === 'country_names') {
+      contentEl.textContent = '点击一个国家，仅查看国家名称';
+    } else {
+      contentEl.textContent = '点击一个国家查看 ' + (label || '数据') + (unit ? '（' + unit + '）' : '');
+    }
+    if (sourceEl && metricMeta && currentMetric !== 'country_names') {
+      sourceEl.textContent = (metricMeta.source && metricMeta.source.length ? '来源: ' + metricMeta.source[0] : '') + (metricMeta.lastUpdated ? ' | 更新: ' + metricMeta.lastUpdated : '');
+    }
+    return;
+  }
+  const name = deriveCountryName(feature);
+  const value = feature.__metricValue;
+  titleEl.textContent = name;
+  if (currentMetric === 'country_names') {
+    contentEl.textContent = '';
+  } else {
+    let displayValue;
+    if (value == null) {
+      displayValue = '暂无数据';
+    } else if (currentMetric === 'population_2024') {
+      // 人口使用更自然的单位：亿 / 千万 / 百万 / 万 / 人
+      const absVal = Math.abs(value);
+      if (absVal >= 1e8) {
+        displayValue = (value / 1e8).toFixed(1).replace(/\.0$/, '') + '亿';
+      } else if (absVal >= 1e7) {
+        displayValue = (value / 1e7).toFixed(1).replace(/\.0$/, '') + '千万';
+      } else if (absVal >= 1e6) {
+        displayValue = (value / 1e6).toFixed(1).replace(/\.0$/, '') + '百万';
+      } else if (absVal >= 1e4) {
+        displayValue = (value / 1e4).toFixed(1).replace(/\.0$/, '') + '万';
+      } else {
+        displayValue = formatNumberLocalized(value);
+      }
+    } else {
+      displayValue = formatNumberLocalized(value);
+    }
+    let finalUnit = unit;
+    if (finalUnit === 'value') finalUnit = null; // hide generic placeholder
+    // If label already contains the unit text (e.g. 外国直接投资净流出（占GDP的百分比）) avoid duplication
+    if (finalUnit && label && label.indexOf(finalUnit) !== -1) finalUnit = null;
+    contentEl.textContent = label + ': ' + displayValue + (finalUnit && displayValue !== '暂无数据' ? ' ' + finalUnit : '');
+  }
+  if (sourceEl && metricMeta && currentMetric !== 'country_names') {
+    const srcPrimary = metricMeta.source && metricMeta.source.length ? metricMeta.source[0] : '';
+    sourceEl.textContent = srcPrimary ? ('来源: ' + srcPrimary) : '';
+  }
+}
+
+// Attach search events after DOM ready (renderer already appended)
+setTimeout(() => {
+  const btn = document.getElementById('metricSearchBtn');
+  const input = document.getElementById('metricInput');
+  const sugg = document.getElementById('metricSuggestions');
+  if (btn && input && sugg) {
+    let suggestionItems = [];
+    let highlightedIndex = -1;
+
+    const loadMetricSafe = (key) => {
+      if (!key) return;
+      let found = null;
+      if (METRICS_INDEX) {
+        found = METRICS_INDEX.find(m => m.key === key) || null;
+        if (found) {
+          const isCsv = typeof found.file === 'string' && found.file.startsWith('csv:');
+          // Create a def entry for both JSON and CSV to route loadMetric accordingly
+          if (isCsv) {
+            METRIC_DEFS[found.key] = { file: found.file, norm: found.normalization || 'linear', title: found.name, label: found.name };
+          } else {
+            METRIC_DEFS[found.key] = METRIC_DEFS[found.key] || { file: found.file.replace(/^src\/files\//, ''), norm: found.normalization || 'linear', title: found.name, label: found.name };
+          }
+        }
+      }
+      // 同步搜索框显示为当前已加载指标的名称
+      if (found) {
+        input.value = found.nameZh || found.name || found.key;
+      }
+      loadMetric(key);
+    };
+
+    const renderSuggestions = (query) => {
+      const qRaw = (query || '').trim();
+      // 未输入任何内容时，不显示提示列表
+      if (!qRaw) {
+        sugg.style.display = 'none';
+        suggestionItems = [];
+        highlightedIndex = -1;
+        return;
+      }
+      if (!METRICS_INDEX || !METRICS_INDEX.length) {
+        sugg.style.display = 'none';
+        suggestionItems = [];
+        highlightedIndex = -1;
+        return;
+      }
+      const q = qRaw.toLowerCase();
+      let list = METRICS_INDEX;
+      if (q) {
+        list = METRICS_INDEX.filter(m => {
+          const zh = (m.nameZh || '').toLowerCase();
+          const en = (m.name || '').toLowerCase();
+          const key = (m.key || '').toLowerCase();
+          return zh.includes(q) || en.includes(q) || key.includes(q);
+        });
+      }
+      if (!list.length) {
+        sugg.innerHTML = '<div style="padding:6px 10px;color:#8a95a1;">无匹配指标</div>';
+        sugg.style.display = 'block';
+        suggestionItems = [];
+        highlightedIndex = -1;
+        return;
+      }
+      sugg.innerHTML = '';
+      suggestionItems = list.slice(0, 12);
+      highlightedIndex = -1;
+      suggestionItems.forEach((m, idx) => {
+        const div = document.createElement('div');
+        // 提示框中只显示中文名称（没有中文则退回英文名）
+        div.textContent = m.nameZh || m.name || m.key;
+        div.dataset.key = m.key;
+        div.style.padding = '6px 10px';
+        div.style.cursor = 'pointer';
+        div.addEventListener('mouseenter', () => {
+          highlightedIndex = idx;
+          updateHighlight();
+        });
+        div.addEventListener('click', () => {
+          input.value = m.nameZh || m.name;
+          sugg.style.display = 'none';
+          loadMetricSafe(m.key);
+        });
+        sugg.appendChild(div);
+      });
+      sugg.style.display = 'block';
+    };
+
+    const updateHighlight = () => {
+      const children = Array.from(sugg.children);
+      children.forEach((el, i) => {
+        if (i === highlightedIndex) {
+          el.style.background = '#e4ecf5';
+        } else {
+          el.style.background = '#fff';
+        }
+      });
+    };
+
+    input.addEventListener('input', (e) => {
+      renderSuggestions(e.target.value);
+    });
+
+    // 聚焦时不自动展开，只有真正输入内容时才显示
+
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown') {
+        if (!suggestionItems.length) return;
+        e.preventDefault();
+        highlightedIndex = (highlightedIndex + 1) % suggestionItems.length;
+        updateHighlight();
+      } else if (e.key === 'ArrowUp') {
+        if (!suggestionItems.length) return;
+        e.preventDefault();
+        highlightedIndex = (highlightedIndex <= 0 ? suggestionItems.length - 1 : highlightedIndex - 1);
+        updateHighlight();
+      } else if (e.key === 'Enter') {
+        const q = (input.value || '').trim().toLowerCase();
+        if (!METRICS_INDEX) return;
+        let found = null;
+        if (highlightedIndex >= 0 && highlightedIndex < suggestionItems.length) {
+          found = suggestionItems[highlightedIndex];
+        } else if (q) {
+          found = METRICS_INDEX.find(m => {
+            const zh = (m.nameZh || '').toLowerCase();
+            const en = (m.name || '').toLowerCase();
+            const key = (m.key || '').toLowerCase();
+            return zh === q || en === q || key === q;
+          }) || METRICS_INDEX.find(m => {
+            const zh = (m.nameZh || '').toLowerCase();
+            const en = (m.name || '').toLowerCase();
+            const key = (m.key || '').toLowerCase();
+            return zh.includes(q) || en.includes(q) || key.includes(q);
+          });
+        }
+        if (found) {
+          loadMetricSafe(found.key);
+          sugg.style.display = 'none';
+        }
+      } else if (e.key === 'Escape') {
+        sugg.style.display = 'none';
+      }
+    });
+
+    btn.addEventListener('click', () => {
+      const q = (input.value || '').trim().toLowerCase();
+      if (!METRICS_INDEX || !q) {
+        renderSuggestions('');
+        return;
+      }
+      const found = METRICS_INDEX.find(m => {
+        const zh = (m.nameZh || '').toLowerCase();
+        const en = (m.name || '').toLowerCase();
+        const key = (m.key || '').toLowerCase();
+        return zh.includes(q) || en.includes(q) || key.includes(q);
+      });
+      if (found) {
+        loadMetricSafe(found.key);
+        sugg.style.display = 'none';
+      } else {
+        renderSuggestions(q);
+      }
+    });
+
+    document.addEventListener('click', (e) => {
+      const panel = document.getElementById('searchPanel');
+      if (!panel || !panel.contains(e.target)) {
+        sugg.style.display = 'none';
+        highlightedIndex = -1;
+        suggestionItems = [];
+      }
+    });
+  }
+}, 200);
+
+// Localized number formatter for Chinese grouping
+function formatNumberLocalized(v) {
+  if (v == null) return '—';
+  // Use Intl with zh-CN locale
+  try {
+    return new Intl.NumberFormat('zh-CN').format(v);
+  } catch (e) {
+    return v.toString();
+  }
 }
 
 function animate() {

@@ -1,0 +1,21 @@
+{
+  "meta": {
+    "name": "Forest Area Share 2024",
+    "nameZh": "森林覆盖率 (2024)",
+    "unit": "percent_of_land_area",
+    "description": "Forest area as a percentage of total land area (approx., demo data)",
+    "lastUpdated": "2024-01-01",
+    "source": [
+      "FAO / World Bank (demo placeholder)"
+    ]
+  },
+  "data": {
+    "BR": 59,
+    "RU": 49,
+    "CA": 38,
+    "CN": 23,
+    "US": 33,
+    "ID": 50,
+    "SE": 69
+  }
+}
