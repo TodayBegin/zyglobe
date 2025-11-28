@@ -1093,13 +1093,7 @@ function getWarehouseMetricValue(feature, metricKey) {
   return typeof v === 'number' ? v : null;
 }
 
-function findMetricKeyFromQuery(q) {
-  const lower = q.toLowerCase();
-  for (const entry of METRIC_KEYWORDS) {
-    if (entry.match.some(m => lower.includes(m))) return entry.key;
-  }
-  return null;
-}
+// Removed unused keyword query helper (findMetricKeyFromQuery) to simplify code.
 
 // Try to load metrics index manifest (used by dynamic search suggestions)
 async function loadMetricsIndex() {
@@ -1250,11 +1244,7 @@ function parseCSVLine(line) {
   return result;
 }
 
-function sanitizeMetricKey(name) {
-  // Preserve Unicode letters; collapse whitespace to underscores; limit length
-  const s = String(name).trim().replace(/[\s]+/g, '_');
-  return s.slice(0, 120);
-}
+// Removed obsolete sanitizeMetricKey (no longer used; keys now fixed by column index).
 
 function tryParseNumber(val) {
   if (val == null) return null;
@@ -1284,27 +1274,7 @@ function deriveCountryName(f) {
 }
 
 // Dev helper: log ISO codes that are missing Chinese names
-function logMissingCountryNamesZH() {
-  if (!COUNTRY_NAMES_ZH) {
-    console.warn('COUNTRY_NAMES_ZH not loaded yet.');
-    return;
-  }
-  const missing = new Set();
-  countries.features.forEach(f => {
-    if (!f || !f.properties) return;
-    const p = f.properties;
-    const iso = p.ISO_A2 || p.ISO_A2_EH || p.ADM0_A3 || p.GU_A3 || null;
-    if (!iso) return;
-    if (!Object.prototype.hasOwnProperty.call(COUNTRY_NAMES_ZH, iso)) {
-      missing.add(iso);
-    }
-  });
-  if (missing.size === 0) {
-    console.log('All ISO codes in GeoJSON have Chinese names.');
-  } else {
-    console.warn('ISO codes missing Chinese names:', Array.from(missing).sort());
-  }
-}
+// Removed dev helper logMissingCountryNamesZH to reduce bundle size.
 
 function updateInfoPanel(feature) {
   const panel = document.getElementById('infoPanel');
@@ -1359,13 +1329,81 @@ function updateInfoPanel(feature) {
         displayValue = formatNumberLocalized(value);
       }
     } else {
-      displayValue = formatNumberLocalized(value);
+      // Unit-aware number formatting
+      const u = (unit || '').toLowerCase();
+      const isPercent = u.includes('%') || u.includes('百分比') || u.includes('percent');
+      const isUsd = u.includes('美元') || u.includes('usd') || u.includes('us$') || u.includes('dollar');
+      if (isPercent) {
+        // Limit decimals for percentages
+        const v = Number(value);
+        if (Number.isFinite(v)) {
+          displayValue = v.toFixed(Math.abs(v) < 1 ? 3 : 2).replace(/\.0+$/, '.0');
+        } else {
+          displayValue = formatNumberLocalized(value);
+        }
+      } else if (isUsd) {
+        // Compact currency formatting for USD
+        const v = Number(value);
+        if (Number.isFinite(v)) {
+          if (Math.abs(v) >= 1e12) {
+            displayValue = (v / 1e12).toFixed(2).replace(/\.00$/, '') + '万亿美元';
+          } else if (Math.abs(v) >= 1e9) {
+            displayValue = (v / 1e9).toFixed(1).replace(/\.0$/, '') + '十亿美元';
+          } else if (Math.abs(v) >= 1e6) {
+            displayValue = (v / 1e6).toFixed(1).replace(/\.0$/, '') + '百万美元';
+          } else {
+            displayValue = formatNumberLocalized(v) + ' 美元';
+          }
+        } else {
+          displayValue = formatNumberLocalized(value);
+        }
+      } else {
+        // Area/length compact units based on unit keywords
+        const v = Number(value);
+        const uText = (unit || '').toLowerCase();
+        const isKm2 = uText.includes('平方公里') || uText.includes('平方千米') || uText.includes('km²') || uText.includes('km2');
+        const isKm = (!isKm2) && (uText.includes('公里') || uText.includes('千米') || uText.includes('km'));
+        const isMeter = (!isKm2 && !isKm) && (uText.includes('米') || uText.includes('m'));
+        if (Number.isFinite(v) && (isKm2 || isKm || isMeter)) {
+          if (isKm2) {
+            if (Math.abs(v) >= 1e6) {
+              displayValue = (v / 1e6).toFixed(2).replace(/\.00$/, '') + ' 百万平方公里';
+            } else if (Math.abs(v) >= 1e4) {
+              displayValue = (v / 1e4).toFixed(2).replace(/\.00$/, '') + ' 万平方公里';
+            } else {
+              displayValue = formatNumberLocalized(v);
+            }
+          } else if (isKm) {
+            if (Math.abs(v) >= 1e6) {
+              displayValue = (v / 1e6).toFixed(2).replace(/\.00$/, '') + ' 百万公里';
+            } else if (Math.abs(v) >= 1e4) {
+              displayValue = (v / 1e4).toFixed(2).replace(/\.00$/, '') + ' 万公里';
+            } else {
+              displayValue = formatNumberLocalized(v);
+            }
+          } else if (isMeter) {
+            if (Math.abs(v) >= 1e6) {
+              displayValue = (v / 1e6).toFixed(2).replace(/\.00$/, '') + ' 百万米';
+            } else if (Math.abs(v) >= 1e4) {
+              displayValue = (v / 1e4).toFixed(2).replace(/\.00$/, '') + ' 万米';
+            } else {
+              displayValue = formatNumberLocalized(v);
+            }
+          }
+        } else {
+          displayValue = formatNumberLocalized(value);
+        }
+      }
     }
     let finalUnit = unit;
     if (finalUnit === 'value') finalUnit = null; // hide generic placeholder
     // If label already contains the unit text (e.g. 外国直接投资净流出（占GDP的百分比）) avoid duplication
     if (finalUnit && label && label.indexOf(finalUnit) !== -1) finalUnit = null;
-    contentEl.textContent = label + ': ' + displayValue + (finalUnit && displayValue !== '暂无数据' ? ' ' + finalUnit : '');
+    // For percent units, append % symbol if not already present in unit string
+    const percentSuffix = (finalUnit && (finalUnit.includes('%') || finalUnit.includes('百分比'))) ? '%' : '';
+    // If we already embedded a currency unit inside displayValue for USD, avoid appending unit again
+    const suppressUnit = (finalUnit && (finalUnit.includes('美元') || finalUnit.toLowerCase().includes('usd'))) && /美元$/.test(displayValue);
+    contentEl.textContent = label + ': ' + displayValue + (displayValue !== '暂无数据' && !suppressUnit ? ((finalUnit ? ' ' + finalUnit : '') + percentSuffix) : '');
   }
   if (sourceEl && metricMeta && currentMetric !== 'country_names') {
     const srcPrimary = metricMeta.source && metricMeta.source.length ? metricMeta.source[0] : '';
@@ -1465,6 +1503,8 @@ setTimeout(() => {
       children.forEach((el, i) => {
         if (i === highlightedIndex) {
           el.style.background = '#e4ecf5';
+          // Ensure the highlighted item stays visible within the scrollable list
+          try { el.scrollIntoView({ block: 'nearest' }); } catch (e) {}
         } else {
           el.style.background = '#fff';
         }
