@@ -54,33 +54,22 @@ let metricNormalizationMode = 'linear'; // 'linear' or 'log'
 // Daily query limit per browser (approximate per-user limit)
 const DAILY_QUERY_LIMIT = 500;
 
-// Metrics index loaded at startup
-let METRICS_INDEX = null; // will hold parsed metrics_index.json
+// Metrics index loaded at startup（全部来源于 CSV 仓库）
+let METRICS_INDEX = null;
 let COUNTRY_NAMES_ZH = null; // ISO -> Chinese name mapping
 let WAREHOUSE_CSV = null; // parsed warehouse: { isoSet, headers, metrics, dataByISO }
 
-// Map metric keys to file names & normalization
-const METRIC_DEFS = {
-  oil_production_2024: { file: 'metrics/oil_production_2024.json', norm: 'linear', title: 'Oil Production 2024', label: '石油产量', unitFallback: '千桶/日' },
-  gdp_2024: { file: 'metrics/gdp_2024.json', norm: 'log', title: 'GDP 2024', label: 'GDP', unitFallback: '十亿美元' },
-  population_2024: { file: 'metrics/population_2024.json', norm: 'log', title: 'Population 2024', label: '人口', unitFallback: '人' },
-  trade_exports_2024: { file: 'metrics/trade_exports_2024.json', norm: 'log', title: 'Total Exports 2024', label: '出口贸易额总', unitFallback: '十亿美元' },
-  trade_imports_2024: { file: 'metrics/trade_imports_2024.json', norm: 'log', title: 'Total Imports 2024', label: '进口贸易额总', unitFallback: '十亿美元' },
-  commodity_oil_exports_2024: { file: 'metrics/commodity_oil_exports_2024.json', norm: 'log', title: 'Crude Oil Exports 2024', label: '原油出口量', unitFallback: '千桶/日' },
-  commodity_natural_gas_exports_2024: { file: 'metrics/commodity_natural_gas_exports_2024.json', norm: 'log', title: 'Natural Gas Exports 2024', label: '天然气出口量', unitFallback: '十亿立方米' },
-  commodity_coal_exports_2024: { file: 'metrics/commodity_coal_exports_2024.json', norm: 'log', title: 'Coal Exports 2024', label: '煤炭出口量', unitFallback: '百万吨' },
-  electricity_consumption_2024: { file: 'metrics/electricity_consumption_2024.json', norm: 'log', title: 'Electricity Consumption 2024', label: '电力消耗量', unitFallback: '十亿千瓦时' },
-  forest_area_share_2024: { file: 'metrics/forest_area_share_2024.json', norm: 'linear', title: 'Forest Area Share 2024', label: '森林覆盖率', unitFallback: '土地面积百分比' },
-  urbanization_rate_2024: { file: 'metrics/urbanization_rate_2024.json', norm: 'linear', title: 'Urbanization Rate 2024', label: '城镇化率', unitFallback: '人口百分比' },
-  country_names: { file: 'metrics/country_names.json', norm: 'linear', title: 'Country Names', label: '国家名称', unitFallback: 'label_only' }
+// Static meta for内置“国家名称”指标（无需外部文件）
+const COUNTRY_NAME_METRIC = {
+  key: 'country_names',
+  name: 'Country Names',
+  nameZh: '国家名称',
+  label: '国家名称',
+  unit: 'label_only',
+  source: [],
+  normalization: 'linear',
+  lastUpdated: ''
 };
-
-// Keyword mapping (lowercase substring -> metric key)
-const METRIC_KEYWORDS = [
-  { match: ['oil','石油','产量'], key: 'oil_production_2024' },
-  { match: ['gdp','国内生产总值'], key: 'gdp_2024' },
-  { match: ['population','人口'], key: 'population_2024' }
-];
 
 // Unit translations (basic)
 const UNIT_ZH = {
@@ -765,7 +754,7 @@ function initGlobe() {
       // 不占用每日查询次数
       currentMetric = 'country_names';
       metricLoaded = true;
-      metricMeta = { nameZh: '国家名称', unit: 'label_only', source: [], lastUpdated: '' };
+      metricMeta = { ...COUNTRY_NAME_METRIC };
       updateInfoPanel(null);
     });
   } else {
@@ -780,7 +769,7 @@ function initGlobe() {
       loadMetricsIndex();
       currentMetric = 'country_names';
       metricLoaded = true;
-      metricMeta = { nameZh: '国家名称', unit: 'label_only', source: [], lastUpdated: '' };
+      metricMeta = { ...COUNTRY_NAME_METRIC };
       updateInfoPanel(null);
     }, 300);
   }
@@ -986,92 +975,55 @@ function canLoadMetricToday() {
 }
 
 async function loadMetric(metricKey) {
-  const def = METRIC_DEFS[metricKey];
-  if (!def) {
-    // Attempt warehouse-backed metric
-    await ensureWarehouseCSVLoaded();
-    const found = WAREHOUSE_CSV && WAREHOUSE_CSV.metrics && WAREHOUSE_CSV.metrics.find(m => m.key === metricKey);
-    if (!found) {
-      // eslint-disable-next-line no-console
-      console.warn('Unknown metric key:', metricKey);
-      return;
-    }
-    const quotaW = canLoadMetricToday();
-    if (!quotaW.ok) { alert('今日查询次数已达上限（50次），请明天再来。'); return; }
-    currentMetric = metricKey;
-    metricNormalizationMode = 'linear';
-    let maxV = 0;
-    countries.features.forEach(f => {
-      const v = getWarehouseMetricValue(f, metricKey);
-      if (typeof v === 'number') { f.__metricValue = v; if (v > maxV) maxV = v; } else { f.__metricValue = null; }
-    });
-    metricMaxValue = maxV;
+  if (!metricKey) return;
+
+  // 内置“国家名称”指标：不计入每日限额，也无需数据映射
+  if (metricKey === COUNTRY_NAME_METRIC.key) {
+    currentMetric = COUNTRY_NAME_METRIC.key;
+    metricNormalizationMode = COUNTRY_NAME_METRIC.normalization;
+    metricMaxValue = 0;
+    countries.features.forEach(f => { f.__metricValue = null; });
     metricLoaded = true;
-    metricMeta = { nameZh: found.nameZh || found.name || metricKey, unit: (found.unit || 'value'), source: ['各国数据2024年.csv'], lastUpdated: '' };
+    metricMeta = { ...COUNTRY_NAME_METRIC };
     refreshPolygons();
     updateInfoPanel(null);
     return;
   }
 
   const quota = canLoadMetricToday();
-    if (!quota.ok) {
-      // 简单提示：今日查询次数已达上限
-      alert('今日查询次数已达上限（' + DAILY_QUERY_LIMIT + '次），请明天再来。');
-      return;
-    }
-
-  try {
-    // Route CSV-backed metrics through warehouse instead of fetching JSON
-    if (typeof def.file === 'string' && def.file.startsWith('csv:')) {
-      await ensureWarehouseCSVLoaded();
-      const quotaW = canLoadMetricToday();
-      if (!quotaW.ok) { alert('今日查询次数已达上限（' + DAILY_QUERY_LIMIT + '次），请明天再来。'); return; }
-      currentMetric = metricKey;
-      metricNormalizationMode = def.norm || 'linear';
-      let maxV = 0;
-      countries.features.forEach(f => {
-        const v = getWarehouseMetricValue(f, metricKey);
-        if (typeof v === 'number') { f.__metricValue = v; if (v > maxV) maxV = v; } else { f.__metricValue = null; }
-      });
-      metricMaxValue = maxV;
-      metricLoaded = true;
-      // Attempt to find matching warehouse metric for unit if available
-      let u = 'value';
-      if (WAREHOUSE_CSV && Array.isArray(WAREHOUSE_CSV.metrics)) {
-        const fm = WAREHOUSE_CSV.metrics.find(m => m.key === metricKey);
-        if (fm && fm.unit) u = fm.unit;
-      }
-      metricMeta = { nameZh: def.label || def.title || metricKey, unit: u, source: ['各国数据2024年.csv'], lastUpdated: '' };
-      refreshPolygons();
-      updateInfoPanel(null);
-      return;
-    }
-    const resp = await fetch('src/files/' + def.file);
-    if (!resp.ok) {
-      // eslint-disable-next-line no-console
-      console.warn('Failed to fetch metric file:', def.file, resp.status);
-      return;
-    }
-    const json = await resp.json();
-    const data = json.data || {};
-    metricMeta = json.meta || null;
-    currentMetric = metricKey;
-    metricNormalizationMode = def.norm || 'linear';
-    metricMaxValue = 0;
-    countries.features.forEach(f => {
-      const props = f.properties || {};
-      const code = props.ISO_A2 || props.ISO_A2_EH || props.ADM0_A3 || props.ADM0_A3_UN || props.GU_A3 || null;
-      const val = (code && Object.prototype.hasOwnProperty.call(data, code)) ? data[code] : null;
-      if (typeof val === 'number' && val > metricMaxValue) metricMaxValue = val;
-      f.__metricValue = (typeof val === 'number') ? val : null;
-    });
-    metricLoaded = true;
-    refreshPolygons();
-    updateInfoPanel(null);
-  } catch (e) {
-    // eslint-disable-next-line no-console
-    console.error('Error loading metric', metricKey, e);
+  if (!quota.ok) {
+    alert('今日查询次数已达上限（' + DAILY_QUERY_LIMIT + '次），请明天再来。');
+    return;
   }
+
+  await ensureWarehouseCSVLoaded();
+  const found = WAREHOUSE_CSV && WAREHOUSE_CSV.metrics && WAREHOUSE_CSV.metrics.find(m => m.key === metricKey);
+  if (!found) {
+    console.warn('Unknown CSV metric key:', metricKey);
+    return;
+  }
+
+  currentMetric = metricKey;
+  metricNormalizationMode = found.normalization || 'linear';
+  let maxV = 0;
+  countries.features.forEach(f => {
+    const v = getWarehouseMetricValue(f, metricKey);
+    if (typeof v === 'number') { f.__metricValue = v; if (v > maxV) maxV = v; } else { f.__metricValue = null; }
+  });
+  metricMaxValue = maxV;
+  metricLoaded = true;
+  metricMeta = {
+    key: metricKey,
+    name: found.name,
+    nameZh: found.nameZh || found.name,
+    label: found.nameZh || found.name || metricKey,
+    unit: found.unit || 'value',
+    source: found.source ? [].concat(found.source) : ['各国数据2024年.csv'],
+    normalization: metricNormalizationMode,
+    lastUpdated: found.lastUpdated || ''
+  };
+  refreshPolygons();
+  updateInfoPanel(null);
 }
 
 function computeNormalizedMetric(raw) {
@@ -1097,16 +1049,22 @@ function getWarehouseMetricValue(feature, metricKey) {
 
 // Try to load metrics index manifest (used by dynamic search suggestions)
 async function loadMetricsIndex() {
+  // Only use CSV warehouse metrics; drop JSON-indexed metrics from suggestions
   try {
-    const resp = await fetch('src/files/metrics_index.json');
-    if (!resp.ok) return;
-    const json = await resp.json();
-    METRICS_INDEX = json.metrics || [];
-    // Augment with CSV warehouse metrics
+    METRICS_INDEX = [];
     await ensureWarehouseCSVLoaded();
     if (WAREHOUSE_CSV && Array.isArray(WAREHOUSE_CSV.metrics)) {
-      const existingKeys = new Set(METRICS_INDEX.map(m => m.key));
-      WAREHOUSE_CSV.metrics.forEach(m => { if (!existingKeys.has(m.key)) METRICS_INDEX.push(m); });
+      METRICS_INDEX = [
+        {
+          key: COUNTRY_NAME_METRIC.key,
+          name: COUNTRY_NAME_METRIC.name,
+          nameZh: COUNTRY_NAME_METRIC.nameZh,
+          unit: COUNTRY_NAME_METRIC.unit,
+          normalization: COUNTRY_NAME_METRIC.normalization,
+          file: 'builtin:country_names'
+        },
+        ...WAREHOUSE_CSV.metrics
+      ];
     }
   } catch (e) {
     // ignore silently
@@ -1282,10 +1240,10 @@ function updateInfoPanel(feature) {
   const titleEl = document.getElementById('infoTitle');
   const contentEl = document.getElementById('infoContent');
   const sourceEl = document.getElementById('infoSource');
-  const def = METRIC_DEFS[currentMetric] || null;
-  const unitRaw = metricMeta && metricMeta.unit ? metricMeta.unit : (def ? def.unitFallback : 'value');
+  const meta = metricMeta || null;
+  const unitRaw = meta && meta.unit ? meta.unit : 'value';
   const unit = UNIT_ZH[unitRaw] || unitRaw;
-  const label = def ? def.label : '数据';
+  const label = meta && (meta.label || meta.nameZh || meta.name) ? (meta.label || meta.nameZh || meta.name) : '数据';
   if (!metricLoaded) {
     titleEl.textContent = '国家名称';
     contentEl.textContent = '点击一个国家，仅查看国家名称';
@@ -1293,8 +1251,9 @@ function updateInfoPanel(feature) {
     return;
   }
   if (!feature) {
-    const metricTitle = (METRICS_INDEX && currentMetric) ? ( (METRICS_INDEX.find(m=>m.key===currentMetric) || {}).nameZh || (METRIC_DEFS[currentMetric] ? METRIC_DEFS[currentMetric].title : null) ) : (def ? def.title : 'Metric');
-    titleEl.textContent = metricTitle || (def ? def.title : 'Metric');
+    const fromIndex = (METRICS_INDEX && currentMetric) ? (METRICS_INDEX.find(m => m.key === currentMetric) || null) : null;
+    const metricTitle = (meta && (meta.nameZh || meta.name)) || (fromIndex && (fromIndex.nameZh || fromIndex.name)) || (currentMetric || 'Metric');
+    titleEl.textContent = metricTitle;
     if (currentMetric === 'country_names') {
       contentEl.textContent = '点击一个国家，仅查看国家名称';
     } else {
@@ -1425,19 +1384,12 @@ setTimeout(() => {
       let found = null;
       if (METRICS_INDEX) {
         found = METRICS_INDEX.find(m => m.key === key) || null;
-        if (found) {
-          const isCsv = typeof found.file === 'string' && found.file.startsWith('csv:');
-          // Create a def entry for both JSON and CSV to route loadMetric accordingly
-          if (isCsv) {
-            METRIC_DEFS[found.key] = { file: found.file, norm: found.normalization || 'linear', title: found.name, label: found.name };
-          } else {
-            METRIC_DEFS[found.key] = METRIC_DEFS[found.key] || { file: found.file.replace(/^src\/files\//, ''), norm: found.normalization || 'linear', title: found.name, label: found.name };
-          }
-        }
       }
       // 同步搜索框显示为当前已加载指标的名称
       if (found) {
         input.value = found.nameZh || found.name || found.key;
+      } else if (key === COUNTRY_NAME_METRIC.key) {
+        input.value = COUNTRY_NAME_METRIC.nameZh;
       }
       loadMetric(key);
     };
