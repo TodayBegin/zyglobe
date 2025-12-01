@@ -25,7 +25,7 @@ const SYNONYM_GROUPS = [
   ["出口", "export", "输出", "出口额"],
   ["进口", "import", "输入", "进口额"],
   ["能源", "energy", "能耗", "能源消耗"],
-  ["电力", "electricity", "power", "电能", "用电", "电力生产"],
+  ["电力", "electricity", "电能", "用电", "电力生产", "电力消耗", "发电量", "电力供应"],
   ["教育", "education", "教育水平", "受教育程度"],
   ["健康", "health", "医疗", "healthcare", "卫生健康"],
   ["卫生", "sanitation", "卫生设施", "卫生服务"],
@@ -79,6 +79,17 @@ const SYNONYM_GROUPS = [
   ["粮食", "food", "粮食产量", "粮食生产"],
   ["电信", "ict", "信息通信技术"]
 ];
+
+// 概念优选指标映射表
+const INTENT_PREFERRED_METRIC = {
+  gdp: ["国内生产总值"],
+  "gross domestic product": ["国内生产总值"],
+  "国内生产总值": ["国内生产总值"],
+  forest: ["森林面积（平方公里）"],
+  "森林": ["森林面积（平方公里）"],
+  electricity: ["电力生产总量（千瓦时）", "电力消耗总量（千瓦时）"],
+  "电力": ["电力生产总量（千瓦时）", "电力消耗总量（千瓦时）"],
+};
 
 const POPULARITY_PRIORS = [
   { weight: 0.55, keywords: ["gdp", "国内生产总值", "gross domestic product"] },
@@ -290,14 +301,33 @@ function findMetricMatches(query) {
   const expandedTerms = expandQueryTerms(qRaw);
   if (!expandedTerms.length) return [];
   const intents = resolveQueryIntents(expandedTerms, qRaw);
+  // 优选指标加权
+  const preferredMetricNames = [];
+  intents.forEach(({ keywords }) => {
+    keywords.forEach((kw) => {
+      if (INTENT_PREFERRED_METRIC[kw]) {
+        INTENT_PREFERRED_METRIC[kw].forEach((name) => {
+          preferredMetricNames.push(name);
+        });
+      }
+    });
+  });
   const scored = state.metricsIndex.map((metric) => {
     const score = computeMetricScore(metric, expandedTerms);
     const popularity = computePopularityBoost(metric, intents);
-    return { metric, score, popularity, combined: score + popularity };
-  }).filter((item) => item.score > 0.25 || item.popularity > 0.18);
+    let preferred = 0;
+    if (preferredMetricNames.length) {
+      const metricName = metric.nameZh || metric.name || "";
+      if (preferredMetricNames.some((n) => metricName.includes(n))) {
+        preferred = 1.5; // 明确优选指标加高分
+      }
+    }
+    return { metric, score, popularity, preferred, combined: score + popularity + preferred };
+  }).filter((item) => item.score > 0.25 || item.popularity > 0.18 || item.preferred > 0);
 
   scored.sort((a, b) => {
     if (b.combined !== a.combined) return b.combined - a.combined;
+    if (b.preferred !== a.preferred) return b.preferred - a.preferred;
     if (b.score !== a.score) return b.score - a.score;
     if (b.popularity !== a.popularity) return b.popularity - a.popularity;
     const nameA = a.metric.nameZh || a.metric.name || a.metric.key || "";

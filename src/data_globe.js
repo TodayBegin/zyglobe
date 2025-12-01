@@ -18,6 +18,17 @@ import { COUNTRY_NAME_METRIC, loadCountryNamesZH, computeNormalizedMetric } from
 const state = appState;
 const colorTransition = state.colorTransition;
 
+// FPS counter state
+let fpsElem = null;
+let fpsLastTime = Date.now();
+let fpsFrameCount = 0;
+// Throttle control for polygon refreshes
+let lastPolygonRefresh = 0;
+const POLYGON_REFRESH_INTERVAL_MS = 120; // limit polygon updates to ~8Hz
+
+// Cache for selected outline meshes to avoid rebuilding identical geometry
+const selectedOutlineCache = new Map();
+
 // 已移除高度动画与直接几何操作逻辑，保持最简选择/悬停方案
 
 // ========================= CONSTANTS =========================
@@ -95,6 +106,24 @@ function init() {
 
   // Enable dragging of the info panel (top-right data card)
   setupInfoPanelDrag();
+
+  // Create FPS counter in bottom-left
+  try {
+    fpsElem = document.createElement('div');
+    fpsElem.id = 'fpsCounter';
+    fpsElem.style.position = 'fixed';
+    fpsElem.style.left = '8px';
+    fpsElem.style.bottom = '8px';
+    fpsElem.style.padding = '6px 8px';
+    fpsElem.style.background = 'rgba(0,0,0,0.6)';
+    fpsElem.style.color = '#fff';
+    fpsElem.style.fontFamily = 'Arial, Helvetica, sans-serif';
+    fpsElem.style.fontSize = '12px';
+    fpsElem.style.borderRadius = '4px';
+    fpsElem.style.zIndex = 9999;
+    fpsElem.textContent = 'FPS: --';
+    document.body.appendChild(fpsElem);
+  } catch (e) {}
 }
 
 // Ensure polygon materials stay transparent & ordered
@@ -789,14 +818,42 @@ function buildSelectedOutline(feature) {
   try {
     const geom = feature.geometry; if (!geom) return null;
     let rings = [];
-    if (geom.type === 'Polygon') { if (geom.coordinates && geom.coordinates.length) rings.push(geom.coordinates[0]); }
-    else if (geom.type === 'MultiPolygon') { if (geom.coordinates && geom.coordinates.length && geom.coordinates[0].length) rings.push(geom.coordinates[0][0]); }
+    if (geom.type === 'Polygon') {
+      if (geom.coordinates && geom.coordinates.length) {
+        // include outer ring of the polygon
+        rings.push(geom.coordinates[0]);
+      }
+    } else if (geom.type === 'MultiPolygon') {
+      if (geom.coordinates && geom.coordinates.length) {
+        // include outer ring of each polygon part so selected outline covers all islands
+        for (let p = 0; p < geom.coordinates.length; p++) {
+          const poly = geom.coordinates[p];
+          if (poly && poly.length) {
+            rings.push(poly[0]);
+          }
+        }
+      }
+    }
     if (!rings.length) return null;
     let baseRadius = 100; if (state.globeMesh && state.globeMesh.geometry && state.globeMesh.geometry.boundingSphere) baseRadius = state.globeMesh.geometry.boundingSphere.radius;
     const radius = baseRadius * 1.0012; // increased lift for selected outline stability
     const positions = [];
     function lonLatToVec(lon, lat) { return lonLatToVector3(radius, lon, lat); }
-    rings.forEach(ring => { for (let i=0;i<ring.length-1;i++){ const a=ring[i]; const b=ring[i+1]; const v1=lonLatToVec(a[0],a[1]); const v2=lonLatToVec(b[0],b[1]); positions.push(v1.x,v1.y,v1.z,v2.x,v2.y,v2.z);} const last=ring[ring.length-1]; const first=ring[0]; const vl=lonLatToVec(last[0],last[1]); const vf=lonLatToVec(first[0],first[1]); positions.push(vl.x,vl.y,vl.z,vf.x,vf.y,vf.z); });
+    // Push edges for each ring (handle multiple rings for MultiPolygon)
+    rings.forEach(ring => {
+      for (let i = 0; i < ring.length - 1; i++) {
+        const a = ring[i];
+        const b = ring[i + 1];
+        const v1 = lonLatToVec(a[0], a[1]);
+        const v2 = lonLatToVec(b[0], b[1]);
+        positions.push(v1.x, v1.y, v1.z, v2.x, v2.y, v2.z);
+      }
+      const last = ring[ring.length - 1];
+      const first = ring[0];
+      const vl = lonLatToVec(last[0], last[1]);
+      const vf = lonLatToVec(first[0], first[1]);
+      positions.push(vl.x, vl.y, vl.z, vf.x, vf.y, vf.z);
+    });
     if(!positions.length) return null;
     const geo=new LineSegmentsGeometry(); geo.setPositions(positions);
     const mat=new LineMaterial({ color:MIN_STYLE.outlineColor, linewidth:3.0, resolution:new Vector2(window.innerWidth,window.innerHeight), transparent:true, opacity:0.0, depthTest:false, depthWrite:false, alphaToCoverage:true });
@@ -809,9 +866,38 @@ function buildSelectedOutline(feature) {
 
 function ensureSelectedOutline(feature) {
   if (!feature || !state.globeMesh) return;
+  // compute a stable cache key for the feature (prefer ISO_A2 / ADM0_A3 / id / name)
+  const props = feature.properties || {};
+  const cacheKey = (props.ISO_A2 && props.ISO_A2.trim()) || (props.ADM0_A3 && props.ADM0_A3.trim()) || feature.id || (props.NAME && props.NAME.trim()) || null;
+
+  // If current selected outline already corresponds to this feature, ensure it's attached and return
+  if (state.selectedOutlineMesh && state.selectedOutlineMesh.userData && state.selectedOutlineMesh.userData.__outlineKey === cacheKey) {
+    if (!state.selectedOutlineMesh.parent) state.globeMesh.add(state.selectedOutlineMesh);
+    return;
+  }
+
+  // Remove previous outline from scene but keep it in cache
   if (state.selectedOutlineMesh && state.selectedOutlineMesh.parent) state.selectedOutlineMesh.parent.remove(state.selectedOutlineMesh);
-  state.selectedOutlineMesh = buildSelectedOutline(feature);
-  if (state.selectedOutlineMesh) state.globeMesh.add(state.selectedOutlineMesh);
+
+  // Use cached outline if available
+  if (cacheKey && selectedOutlineCache.has(cacheKey)) {
+    const cached = selectedOutlineCache.get(cacheKey);
+    state.selectedOutlineMesh = cached;
+    if (state.selectedOutlineMesh) state.globeMesh.add(state.selectedOutlineMesh);
+    return;
+  }
+
+  // Build, cache and attach
+  const outline = buildSelectedOutline(feature);
+  if (outline) {
+    if (cacheKey) {
+      outline.userData = outline.userData || {};
+      outline.userData.__outlineKey = cacheKey;
+      selectedOutlineCache.set(cacheKey, outline);
+    }
+    state.selectedOutlineMesh = outline;
+    state.globeMesh.add(state.selectedOutlineMesh);
+  }
 }
 
 function removeSelectedOutline() {
@@ -846,8 +932,30 @@ function refreshMetricVisuals() {
 
 function animate() {
   state.controls.update();
-  if (colorTransition.isAnimating) refreshPolygons();
+  // Throttle polygon refreshes to avoid heavy work at high FPS or when zoomed
+  try {
+    const now = Date.now();
+    if (colorTransition.isAnimating) {
+      if (now - lastPolygonRefresh > POLYGON_REFRESH_INTERVAL_MS) {
+        refreshPolygons();
+        lastPolygonRefresh = now;
+      }
+    }
+  } catch (e) {}
   state.renderer.render(state.scene, state.camera);
+
+  // FPS accounting (update every 500ms)
+  try {
+    fpsFrameCount += 1;
+    const now = Date.now();
+    const elapsed = now - fpsLastTime;
+    if (elapsed >= 500) {
+      const fps = Math.round((fpsFrameCount / elapsed) * 1000);
+      if (fpsElem) fpsElem.textContent = `FPS: ${fps}`;
+      fpsLastTime = now;
+      fpsFrameCount = 0;
+    }
+  } catch (e) {}
   requestAnimationFrame(animate);
 }
 

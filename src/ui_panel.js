@@ -121,11 +121,73 @@ export function updateInfoPanel(feature) {
 function deriveCountryName(feature) {
   if (!feature || !feature.properties) return "—";
   const props = feature.properties;
-  const iso = props.ISO_A2 || props.ISO_A2_EH || props.ADM0_A3 || props.GU_A3 || null;
+  // Try multiple properties to find a reliable ISO2 code or equivalent
+  const isoCandidates = [props.ISO_A2, props.ISO_A2_EH, props.WB_A2, props.POSTAL, props.ADM0_A3, props.GU_A3, props.WB_A3, props.ISO_A3].filter(Boolean);
+  // Prefer 2-letter codes (ISO A2 / WB_A2 / POSTAL), but also map 3-letter codes via warehouse iso3To2
+  const warehouse = state.warehouseCSV || null;
+  const iso3map = warehouse && warehouse.iso3To2 ? warehouse.iso3To2 : null;
+  for (const cand of isoCandidates) {
+    if (!cand) continue;
+    const c = String(cand).trim();
+    if (c.length === 2) {
+      const key = c.toUpperCase();
+      if (warehouse && warehouse.dataByISO && warehouse.dataByISO[key] && warehouse.dataByISO[key].__nameZh) return warehouse.dataByISO[key].__nameZh;
+      if (state.countryNamesZh && state.countryNamesZh[key]) return state.countryNamesZh[key];
+    }
+    if (c.length === 3 && iso3map) {
+      const mapped = iso3map[c.toUpperCase()];
+      if (mapped) {
+        const k2 = mapped.toUpperCase();
+        if (warehouse && warehouse.dataByISO && warehouse.dataByISO[k2] && warehouse.dataByISO[k2].__nameZh) return warehouse.dataByISO[k2].__nameZh;
+        if (state.countryNamesZh && state.countryNamesZh[k2]) return state.countryNamesZh[k2];
+      }
+    }
+  }
+  // Fall back to previous behavior using the first available candidate
+  const iso = isoCandidates.length ? String(isoCandidates[0]).trim() : null;
   if (iso && state.warehouseCSV && state.warehouseCSV.dataByISO && state.warehouseCSV.dataByISO[iso] && state.warehouseCSV.dataByISO[iso].__nameZh) {
     return state.warehouseCSV.dataByISO[iso].__nameZh;
   }
   if (iso && state.countryNamesZh && state.countryNamesZh[iso]) return state.countryNamesZh[iso];
+
+  // Fallback: try to match by English/ADMIN name against the Chinese name map values
+  try {
+    const namesToTry = [props.ADMIN, props.NAME_LONG, props.NAME, props.FORMAL_EN].filter(Boolean).map((s) => String(s).toLowerCase());
+    if (state.countryNamesZh) {
+      for (const [code, zhName] of Object.entries(state.countryNamesZh)) {
+        if (!zhName) continue;
+        const zhLower = String(zhName).toLowerCase();
+        // If the English name appears inside the Chinese mapping key or value, consider it a match
+        for (const candidate of namesToTry) {
+          if (candidate && (zhLower.includes(candidate) || candidate.includes(zhLower))) {
+            return zhName;
+          }
+        }
+      }
+    }
+  } catch (e) {
+    // ignore fallback errors
+  }
+
+  // Debug: if this is Norway, log the fallback decision (remove before final release)
+  try {
+    const adminName = props.ADMIN || props.NAME_LONG || props.NAME || "";
+    if (String(adminName).trim() === 'Norway') {
+      console.log('deriveCountryName: Norway props lookups -> isoCandidates=', isoCandidates);
+      if (state.warehouseCSV) console.log('deriveCountryName: warehouse keys sample=', Object.keys(state.warehouseCSV.dataByISO || {}).slice(0,10));
+      if (state.countryNamesZh) console.log('deriveCountryName: countryNamesZh[NO]=', state.countryNamesZh['NO']);
+    }
+  } catch (e) {}
+
+  // Known special-case mappings
+  const admin = props.ADMIN || props.NAME_LONG || props.NAME || props.FORMAL_EN || "";
+  const special = {
+    "Northern Cyprus": "北塞浦路斯",
+    "N. Cyprus": "北塞浦路斯",
+    "Northern Cyprus (self-declared)": "北塞浦路斯"
+  };
+  if (special[admin]) return special[admin];
+
   return props.ADMIN || props.NAME_LONG || props.NAME || props.BRK_NAME || props.FORMAL_EN || iso || "—";
 }
 
@@ -133,8 +195,24 @@ function formatMetricValue(value, unit) {
   if (value == null) return "暂无数据";
   if (state.currentMetric === "country_names") return "";
 
-  const unitLower = (unit || "").toLowerCase();
+  let unitLower = (unit || "").toLowerCase();
   const numericValue = Number(value);
+
+  // If unit is not provided (often 'value'), try to infer USD for GDP-like metrics
+  let forceUSD = false;
+  try {
+    if ((!unitLower || unitLower === "value") && state.metricMeta) {
+      const nameZh = (state.metricMeta.nameZh || "").toLowerCase();
+      const nameEn = (state.metricMeta.name || "").toLowerCase();
+      const key = (state.currentMetric || "").toLowerCase();
+      if (nameZh.includes("生产总值") || nameZh.includes("国内生产总值") || nameEn.includes("gdp") || key.includes("gdp")) {
+        forceUSD = true;
+        unitLower = "美元";
+      }
+    }
+  } catch (e) {
+    // non-fatal
+  }
 
   if (state.currentMetric === "population_2024") {
     const absVal = Math.abs(numericValue);
@@ -154,9 +232,11 @@ function formatMetricValue(value, unit) {
 
   if (unitLower.includes("美元") || unitLower.includes("usd") || unitLower.includes("us$") || unitLower.includes("dollar")) {
     if (!Number.isFinite(numericValue)) return formatNumberLocalized(value);
-    if (Math.abs(numericValue) >= 1e12) return (numericValue / 1e12).toFixed(2).replace(/\.00$/, "") + "万亿美元";
-    if (Math.abs(numericValue) >= 1e9) return (numericValue / 1e9).toFixed(1).replace(/\.0$/, "") + "十亿美元";
-    if (Math.abs(numericValue) >= 1e6) return (numericValue / 1e6).toFixed(1).replace(/\.0$/, "") + "百万美元";
+    const abs = Math.abs(numericValue);
+    if (abs >= 1e12) return (numericValue / 1e12).toFixed(2).replace(/\.00$/, "") + " 万亿美元";
+    if (abs >= 1e8) return (numericValue / 1e8).toFixed(2).replace(/\.00$/, "") + " 亿美元";
+    if (abs >= 1e6) return (numericValue / 1e6).toFixed(2).replace(/\.00$/, "") + " 百万美元";
+    if (abs >= 1e3) return (numericValue / 1e3).toFixed(2).replace(/\.00$/, "") + " 千美元";
     return formatNumberLocalized(numericValue) + " 美元";
   }
 

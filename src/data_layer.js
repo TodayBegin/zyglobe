@@ -1,5 +1,16 @@
 import countries from "./files/ne_110m_admin_0_countries.geojson";
 import state from "./state.js";
+// Inline Chinese country names to avoid runtime fetch timing or network failures
+import countryNamesZhJson from "./files/country_names_zh.json";
+
+// Immediately populate the state map so UI can read names synchronously
+try {
+  if (countryNamesZhJson && countryNamesZhJson.data) {
+    state.countryNamesZh = countryNamesZhJson.data;
+  }
+} catch (e) {
+  // non-fatal
+}
 
 const DAILY_QUERY_LIMIT = 500;
 const WAREHOUSE_TTL_MS = 1000 * 60 * 60 * 6; // 6 hours
@@ -169,21 +180,48 @@ async function ensureWarehouseCSVLoaded({ force = false } = {}) {
     const header = parseCSVLine(lines[0]);
     const rows = lines.slice(1).map(parseCSVLine);
 
-    const isoSet = new Set();
-    countries.features.forEach((feature) => {
-      const props = feature.properties;
-      const iso = props && props.ISO_A2;
-      if (iso && iso.length === 2) isoSet.add(iso);
-    });
-
+    // Build iso3->iso2 mapping and a set of valid iso2 codes from multiple properties
     const iso2Set = new Set();
     const iso3To2 = {};
     countries.features.forEach((feature) => {
       const props = feature.properties || {};
-      const iso2 = props.ISO_A2 || null;
-      const iso3 = props.ADM0_A3 || props.ADM0_A3_UN || props.GU_A3 || null;
-      if (iso2 && iso2.length === 2) iso2Set.add(iso2);
-      if (iso2 && iso3 && iso3.length === 3) iso3To2[iso3] = iso2;
+      // Determine a reliable iso2 candidate from several props (prefer WB_A2)
+      const rawIso2 = (props.WB_A2 || props.ISO_A2 || props.POSTAL || "").toString().trim() || null;
+      const iso2 = rawIso2 && rawIso2.length === 2 && rawIso2 !== "-99" ? rawIso2.toUpperCase() : null;
+      if (iso2) iso2Set.add(iso2);
+      // Collect iso3-like candidates from multiple fields
+      const iso3Candidates = [props.WB_A3, props.ADM0_A3, props.ADM0_A3_UN, props.GU_A3, props.ISO_A3, props.BRK_A3, props.UN_A3];
+      iso3Candidates.forEach((c) => {
+        if (!c) return;
+        const s = String(c).trim();
+        if (!s || s === '-99') return;
+        // only map alpha 3-letter codes to avoid numeric placeholders like -99
+        if (/^[A-Za-z]{3}$/.test(s) && iso2) {
+          iso3To2[s.toUpperCase()] = iso2;
+        }
+      });
+    });
+
+    // Now build isoSet by inspecting several fields per feature and mapping ADM0_A3 via iso3To2
+    const isoSet = new Set();
+    countries.features.forEach((feature) => {
+      const props = feature.properties || {};
+      const candidates = [props.ISO_A2, props.WB_A2, props.POSTAL, props.ADM0_A3, props.ADM0_A3_UN, props.GU_A3, props.WB_A3, props.ISO_A3];
+      for (const cand of candidates) {
+        if (!cand) continue;
+        const s = String(cand).trim();
+        if (!s || s === '-99') continue;
+        // prefer clean 2-letter alpha codes
+        if (/^[A-Za-z]{2}$/.test(s)) {
+          isoSet.add(s.toUpperCase());
+          break;
+        }
+        // accept 3-letter alpha codes only if we have a mapping to iso2
+        if (/^[A-Za-z]{3}$/.test(s) && iso3To2[s.toUpperCase()]) {
+          isoSet.add(iso3To2[s.toUpperCase()]);
+          break;
+        }
+      }
     });
 
     let isoCol = -1;
@@ -204,6 +242,9 @@ async function ensureWarehouseCSVLoaded({ force = false } = {}) {
       }
     }
     if (isoCol < 0) isoCol = 1;
+
+    // Debug: report which column was chosen for ISO codes
+    console.log("CSV isoCol detected:", isoCol, "header[isoCol]=", header[isoCol]);
 
     let nameCol = -1;
     for (let i = 0; i < header.length; i += 1) {
@@ -254,7 +295,29 @@ async function ensureWarehouseCSVLoaded({ force = false } = {}) {
       } else if (rawCode.length === 3) {
         iso = iso3To2[rawCode] || null;
       }
-      if (!iso || !isoSet.has(iso)) return;
+      // If we couldn't map by code, try matching the CSV name (Chinese) against countryNamesZh
+      if (!iso) {
+        try {
+          const nameZh = (row[nameCol] || "").trim();
+          if (nameZh && state.countryNamesZh) {
+            for (const k of Object.keys(state.countryNamesZh)) {
+              if (state.countryNamesZh[k] === nameZh) {
+                iso = k;
+                break;
+              }
+            }
+          }
+        } catch (e) {
+          // ignore
+        }
+      }
+      if (!iso) return;
+      // ensure isoSet includes iso discovered via fallback
+      if (!isoSet.has(iso)) isoSet.add(iso);
+      // persist iso3->iso2 mapping for CSV 3-letter codes we resolved
+      if (rawCode.length === 3 && iso) {
+        iso3To2[rawCode] = iso;
+      }
       const obj = dataByISO[iso] || (dataByISO[iso] = {});
       const nameZh = (row[nameCol] || "").trim();
       if (nameZh) obj.__nameZh = nameZh;
@@ -278,11 +341,20 @@ async function ensureWarehouseCSVLoaded({ force = false } = {}) {
       isoSet,
       headers: header,
       metrics: metricsIndex,
-      dataByISO
+      dataByISO,
+      iso3To2
     };
     state.warehouseCSVLoadedAt = Date.now();
     state.warehouseCSVError = null;
     console.log("CSV warehouse loaded: metrics =", metricsIndex.length);
+    // Debug shortcuts to inspect common mappings
+    try {
+      console.log("iso3To2['FRA'] =>", iso3To2['FRA']);
+      console.log("dataByISO has 'FR' =>", !!dataByISO['FR']);
+      console.log('dataByISO sample keys =>', Object.keys(dataByISO).slice(0, 20));
+    } catch (e) {
+      // ignore
+    }
     return true;
   } catch (e) {
     state.warehouseCSVError = e && e.message ? e.message : "数据仓库加载失败";
@@ -293,7 +365,21 @@ async function ensureWarehouseCSVLoaded({ force = false } = {}) {
 
 function getWarehouseMetricValue(feature, metricKey) {
   if (!state.warehouseCSV || !feature || !feature.properties) return null;
-  const iso = feature.properties.ISO_A2 || null;
+  const props = feature.properties || {};
+  const candidates = [props.ISO_A2, props.WB_A2, props.POSTAL, props.ADM0_A3, props.ADM0_A3_UN, props.GU_A3, props.ISO_A3];
+  let iso = null;
+  for (const cand of candidates) {
+    if (!cand) continue;
+    const s = String(cand).trim().toUpperCase();
+    if (s.length === 2 && s !== "-99") {
+      iso = s;
+      break;
+    }
+    if (s.length === 3 && state.warehouseCSV.iso3To2 && state.warehouseCSV.iso3To2[s]) {
+      iso = state.warehouseCSV.iso3To2[s];
+      break;
+    }
+  }
   if (!iso) return null;
   const row = state.warehouseCSV.dataByISO && state.warehouseCSV.dataByISO[iso];
   if (!row) return null;
