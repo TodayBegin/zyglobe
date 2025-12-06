@@ -94,9 +94,10 @@ const POPULARITY_PRIORS = [
   { weight: 0.3, keywords: ["trade", "贸易"] }
 ];
 
-const csvPath = path.join(__dirname, "../src/files/各国数据2024年.csv");
-const text = fs.readFileSync(csvPath, "utf8");
-const firstLine = text.split(/\r?\n/)[0];
+const csvFiles = [
+  { path: path.join(__dirname, "../src/files/各国数据2024年.csv"), name: "各国数据2024年.csv" },
+  { path: path.join(__dirname, "../src/files/ADB各国進出口数据.csv"), name: "ADB各国進出口数据.csv" }
+];
 
 function parseHeader(line) {
   const result = [];
@@ -128,15 +129,28 @@ function parseHeader(line) {
   return result;
 }
 
-const headers = parseHeader(firstLine);
-const metrics = headers
-  .map((name, index) => ({
-    key: `col_${index}`,
-    name,
-    nameZh: name,
-    label: name
-  }))
-  .slice(18); // skip meta columns (approximation)
+let allMetrics = [];
+csvFiles.forEach(file => {
+  if (fs.existsSync(file.path)) {
+    const text = fs.readFileSync(file.path, "utf8");
+    const firstLine = text.split(/\r?\n/)[0];
+    const headers = parseHeader(firstLine);
+    const fileMetrics = headers.map((name, index) => {
+      // In data_layer.js, we skip first 4 columns (iso, name, etc.)
+      if (index < 4) return null;
+      return {
+        key: `csv_${file.name}_col_${index}`,
+        name,
+        nameZh: name,
+        label: name,
+        description: `来自${file.name}`
+      };
+    }).filter(Boolean);
+    allMetrics = allMetrics.concat(fileMetrics);
+  }
+});
+
+const metrics = allMetrics;
 
 function expandQueryTerms(raw) {
   const set = new Set();

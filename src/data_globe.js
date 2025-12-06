@@ -6,7 +6,8 @@
 import ThreeGlobe from "three-globe";
 import { WebGLRenderer, Scene, NormalBlending, Vector3, Color, AmbientLight, PerspectiveCamera, Raycaster, Vector2 } from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import countries from "./files/ne_110m_admin_0_countries.geojson";
+// Load base countries lazily so we can merge overrides (e.g. small-country fixes)
+import baseCountries from "./files/ne_110m_admin_0_countries.geojson";
 import { LineSegments2 } from "three/examples/jsm/lines/LineSegments2.js";
 import { LineMaterial } from "three/examples/jsm/lines/LineMaterial.js";
 import { LineSegmentsGeometry } from "three/examples/jsm/lines/LineSegmentsGeometry.js";
@@ -44,6 +45,58 @@ const OUTLINE_FADE = { start: 0.02, end: 0.08 }; // country outline / selected o
 const GRATICULE_FADE = { start: 0.05, end: 0.15 }; // graticule fade band
 // Gamma for perceptual linear grayscale mapping (display gamma ≈2.2)
 const DISPLAY_GAMMA = 2.2;
+
+// Helper: approximate whether a feature is 'small' by its lon/lat bbox area (degrees^2).
+function isSmallFeatureApprox(f) {
+  try {
+    const geom = f && f.geometry;
+    if (!geom || !geom.coordinates) return false;
+    let lonMin = 180, lonMax = -180, latMin = 90, latMax = -90;
+    const processRing = (ring) => {
+      for (let i = 0; i < ring.length; i++) {
+        const c = ring[i];
+        const lon = c[0]; const lat = c[1];
+        if (lon < lonMin) lonMin = lon;
+        if (lon > lonMax) lonMax = lon;
+        if (lat < latMin) latMin = lat;
+        if (lat > latMax) latMax = lat;
+      }
+    };
+    if (geom.type === 'Polygon') {
+      processRing(geom.coordinates[0] || []);
+    } else if (geom.type === 'MultiPolygon') {
+      for (let p = 0; p < geom.coordinates.length; p++) {
+        processRing(geom.coordinates[p][0] || []);
+      }
+    }
+    const lonRange = Math.abs(lonMax - lonMin);
+    const latRange = Math.abs(latMax - latMin);
+    const bboxArea = lonRange * latRange; // degrees^2 approx
+    return bboxArea < 0.5;
+  } catch (e) { return false; }
+}
+
+// Populate `countries` variable by merging baseCountries with any local overrides
+let countries = baseCountries || { type: 'FeatureCollection', features: [] };
+
+// If a local override file exists, import it (webpack will inline/resolve .geojson imports)
+let singaporeOverride = null;
+try {
+  // require used so that missing file does not break static analysis in environments without the file
+  // webpack's json loader will convert the .geojson to a JS object
+  // eslint-disable-next-line global-require, import/no-dynamic-require
+  singaporeOverride = require('./files/singapore_50m.geojson');
+} catch (e) {
+  // file not present at build time; skip silently
+  singaporeOverride = null;
+}
+
+if (singaporeOverride && singaporeOverride.features && singaporeOverride.features.length) {
+  countries.features = countries.features.filter(f => {
+    try { return !(f.properties && (f.properties.ISO_A3 === 'SGP' || f.properties.ISO_A2 === 'SG')); } catch (e) { return true; }
+  });
+  countries.features.push(...singaporeOverride.features);
+}
 
 init();
 initGlobe();
@@ -230,8 +283,20 @@ function buildNeonCountryOutlines({ attachToInternal = false } = {}) {
   // Micro-lift for outline stability
   const radius = baseRadius * 1.001; // increased lift for line stability
   const positions = [];
+  const visitedEdges = new Set();
 
   function addEdge(a, b) {
+    // Deduplicate shared borders to optimize draw calls
+    // Use 4 decimal places (~11m precision) to identify shared vertices
+    const k1 = `${a[0].toFixed(4)},${a[1].toFixed(4)}`;
+    const k2 = `${b[0].toFixed(4)},${b[1].toFixed(4)}`;
+    if (k1 === k2) return; // Skip zero-length edges
+
+    // Sort keys to ensure direction independence (A->B is same as B->A)
+    const edgeKey = k1 < k2 ? `${k1}|${k2}` : `${k2}|${k1}`;
+    if (visitedEdges.has(edgeKey)) return;
+    visitedEdges.add(edgeKey);
+
     const v1 = lonLatToVec(a[0], a[1]);
     const v2 = lonLatToVec(b[0], b[1]);
     positions.push(v1.x, v1.y, v1.z, v2.x, v2.y, v2.z);
@@ -240,7 +305,8 @@ function buildNeonCountryOutlines({ attachToInternal = false } = {}) {
   function pushRing(ring) {
     if (!ring || ring.length < 3) return;
     for (let i = 0; i < ring.length - 1; i++) addEdge(ring[i], ring[i + 1]);
-    addEdge(ring[ring.length - 1], ring[0]); // close ring
+    // Close ring if needed (addEdge handles zero-length check)
+    addEdge(ring[ring.length - 1], ring[0]);
   }
 
   function lonLatToVec(lon, lat) { return lonLatToVector3(radius, lon, lat); }
@@ -398,6 +464,11 @@ function initGlobe() {
           return interpolateColor(colorTransition.fromColor, colorTransition.toColor, progress);
         }
       }
+
+      if (isSmallFeatureApprox(feat)) {
+        // keep cap transparent for small polygons; selection will be highlighted by outline only
+        return MIN_STYLE.transparent;
+      }
       // If metric data loaded, apply gamma-corrected grayscale
       if (state.metricLoaded && typeof feat.__metricValue === 'number') {
         const t = computeNormalizedMetric(feat.__metricValue);
@@ -472,8 +543,7 @@ function initGlobe() {
         state.hoverFeature = null;
         removeSelectedOutline();
         updateInfoPanel(null);
-        globe.polygonsData(countries.features);
-        applyPolygonMaterialSettingsWithPolling();
+        refreshPolygons();
       }
       return;
     }
@@ -510,8 +580,7 @@ function initGlobe() {
         foundFeat.__hover = false;
         if (state.hoverFeature === foundFeat) state.hoverFeature = null;
         updateInfoPanel(foundFeat);
-        globe.polygonsData(countries.features);
-        applyPolygonMaterialSettingsWithPolling();
+        refreshPolygons();
         return;
       }
 
@@ -526,8 +595,8 @@ function initGlobe() {
       // 启动颜色动画
       startColorTransition(foundFeat, willBeSelected);
       updateInfoPanel(state.selectedFeature); // update panel with new selection
-      globe.polygonsData(countries.features);
-      applyPolygonMaterialSettingsWithPolling();
+      
+      refreshPolygons();
     } else {
       // ocean click: 不再特殊处理，这里不会进入（因为 findFeatureAt 返回 null 才会进入此分支）
     }
@@ -549,7 +618,7 @@ function initGlobe() {
       if (state.hoverFeature) {
         state.hoverFeature.__hover = false;
         state.hoverFeature = null;
-        globe.polygonsData(countries.features);
+        refreshPolygons();
       }
       return;
     }
@@ -626,8 +695,13 @@ function initGlobe() {
 
   globe.rotateY(-Math.PI * (5 / 9));
   globe.rotateZ(-Math.PI / 6);
-  // Static polygon side color
-  globe.polygonSideColor(() => 'rgba(30,50,80,0.88)');
+  // Static polygon side color: only darken sides for the selected feature
+  globe.polygonSideColor((feat) => {
+    try {
+      if (feat && feat.__selected && !isSmallFeatureApprox(feat)) return 'rgba(30,50,80,0.88)';
+    } catch (e) {}
+    return 'rgba(0,0,0,0)';
+  });
   // Keep original polygon strokes fully transparent; custom outline layer handles borders
   globe.polygonStrokeColor(() => 'rgba(0,0,0,0)');
 
@@ -771,6 +845,23 @@ function startColorTransition(feature, toSelected) {
     toColor = feature.__hover ? hoverColor : transparentColor;
   }
   
+  // If this is a very small feature, skip the animated transition to avoid
+  // frequent calls to refreshPolygons() which can cause visible flicker/darkening.
+  if (feature && isSmallFeatureApprox(feature)) {
+    // Apply final state immediately
+    if (toSelected) {
+      feature.__selected = true;
+      feature.__hover = false;
+      ensureSelectedOutline(feature);
+    } else {
+      feature.__selected = false;
+      removeSelectedOutline();
+    }
+    // Force a single refresh (no animation)
+    refreshPolygons();
+    return;
+  }
+
   // 立即启动颜色动画，不再延迟
   colorTransition.isAnimating = true;
   colorTransition.startTime = Date.now();
@@ -916,8 +1007,8 @@ function refreshPolygons() {
 function initializeMetricsHandling() {
   loadCountryNamesZH();
   initMetricController({ onMetricApplied: refreshMetricVisuals });
-  // 默认加载“国家名称”指标，不占用仓库查询配额
-  void applyMetricByKey(COUNTRY_NAME_METRIC.key);
+  // 默认加载“国家名称”指标，不占用仓库查询配额，并且不要把该标签写入搜索框（页面初始应为空）
+  void applyMetricByKey(COUNTRY_NAME_METRIC.key, { suppressSync: true });
 }
 
 function refreshMetricVisuals() {

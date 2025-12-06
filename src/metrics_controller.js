@@ -123,10 +123,10 @@ export function initMetricController({ onMetricApplied } = {}) {
   bindSearchUI();
 }
 
-export async function applyMetricByKey(metricKey, { suppressNotify = false } = {}) {
+export async function applyMetricByKey(metricKey, { suppressNotify = false, suppressSync = false } = {}) {
   if (!metricKey) return false;
   const loaded = await loadMetric(metricKey);
-  if (loaded) syncInputValue(metricKey);
+  if (loaded && !suppressSync) syncInputValue(metricKey);
   if (loaded && !suppressNotify && metricAppliedCallback) {
     metricAppliedCallback(metricKey);
   }
@@ -146,7 +146,8 @@ function bindSearchUI() {
     let suggestionItems = [];
     let highlightedIndex = -1;
 
-    syncInputValue(state.currentMetric || COUNTRY_NAME_METRIC.key);
+    // Do not default the input to COUNTRY_NAME_METRIC on initial bind; keep input empty unless user or app sets a metric
+    if (state.currentMetric) syncInputValue(state.currentMetric);
 
     const resetSuggestions = () => {
       sugg.style.display = "none";

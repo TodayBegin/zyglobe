@@ -112,6 +112,12 @@ async function loadMetric(metricKey) {
     lastUpdated: found.lastUpdated || ""
   };
 
+  // If the metric has a custom unit (e.g. converted from million USD to billion USD),
+  // update the label to reflect the new unit if the label contains the old unit.
+  if (found.unit && found.unit !== "value" && state.metricMeta.label.includes("百万美元") && found.unit === "亿美元") {
+    state.metricMeta.label = state.metricMeta.label.replace("百万美元", "亿美元");
+  }
+
   return true;
 }
 
@@ -166,192 +172,238 @@ async function ensureWarehouseCSVLoaded({ force = false } = {}) {
     return true;
   }
   try {
-    const resp = await fetch("src/files/各国数据2024年.csv");
-    if (!resp.ok) {
-      state.warehouseCSVError = `数据仓库响应异常（${resp.status}）`;
-      return false;
-    }
-    const text = await resp.text();
-    const lines = text.split(/\r?\n/).filter((line) => line.trim().length > 0);
-    if (lines.length < 2) {
-      state.warehouseCSVError = "数据仓库内容为空";
-      return false;
-    }
-    const header = parseCSVLine(lines[0]);
-    const rows = lines.slice(1).map(parseCSVLine);
+    // Attempt to load multiple CSV files and merge them. Primary file first, then optional ADB file.
+    const csvFiles = [
+      { path: "src/files/各国数据2024年.csv", name: "各国数据2024年.csv" },
+      { path: "src/files/ADB各国進出口数据.csv", name: "ADB各国進出口数据.csv", optional: true }
+    ];
 
-    // Build iso3->iso2 mapping and a set of valid iso2 codes from multiple properties
+    // Initialize canonical maps from country features
     const iso2Set = new Set();
     const iso3To2 = {};
     countries.features.forEach((feature) => {
       const props = feature.properties || {};
-      // Determine a reliable iso2 candidate from several props (prefer WB_A2)
       const rawIso2 = (props.WB_A2 || props.ISO_A2 || props.POSTAL || "").toString().trim() || null;
       const iso2 = rawIso2 && rawIso2.length === 2 && rawIso2 !== "-99" ? rawIso2.toUpperCase() : null;
       if (iso2) iso2Set.add(iso2);
-      // Collect iso3-like candidates from multiple fields
       const iso3Candidates = [props.WB_A3, props.ADM0_A3, props.ADM0_A3_UN, props.GU_A3, props.ISO_A3, props.BRK_A3, props.UN_A3];
       iso3Candidates.forEach((c) => {
         if (!c) return;
         const s = String(c).trim();
         if (!s || s === '-99') return;
-        // only map alpha 3-letter codes to avoid numeric placeholders like -99
         if (/^[A-Za-z]{3}$/.test(s) && iso2) {
           iso3To2[s.toUpperCase()] = iso2;
         }
       });
     });
 
-    // Now build isoSet by inspecting several fields per feature and mapping ADM0_A3 via iso3To2
-    const isoSet = new Set();
-    countries.features.forEach((feature) => {
-      const props = feature.properties || {};
-      const candidates = [props.ISO_A2, props.WB_A2, props.POSTAL, props.ADM0_A3, props.ADM0_A3_UN, props.GU_A3, props.WB_A3, props.ISO_A3];
-      for (const cand of candidates) {
-        if (!cand) continue;
-        const s = String(cand).trim();
-        if (!s || s === '-99') continue;
-        // prefer clean 2-letter alpha codes
-        if (/^[A-Za-z]{2}$/.test(s)) {
-          isoSet.add(s.toUpperCase());
-          break;
+    // aggregate results
+    const globalIsoSet = new Set();
+    const globalIso3To2 = Object.assign({}, iso3To2);
+    const globalDataByISO = {};
+    const globalMetrics = [];
+    const seenMetricKeys = new Set();
+
+    for (const csv of csvFiles) {
+      try {
+        const resp = await fetch(csv.path);
+        if (!resp.ok) {
+          if (csv.optional) {
+            console.warn(`Optional CSV not found: ${csv.path} (${resp.status})`);
+            continue;
+          }
+          state.warehouseCSVError = `数据仓库响应异常（${resp.status}）`;
+          return false;
         }
-        // accept 3-letter alpha codes only if we have a mapping to iso2
-        if (/^[A-Za-z]{3}$/.test(s) && iso3To2[s.toUpperCase()]) {
-          isoSet.add(iso3To2[s.toUpperCase()]);
-          break;
+        const text = await resp.text();
+        const lines = text.split(/\r?\n/).filter((line) => line.trim().length > 0);
+        if (lines.length < 2) {
+          if (csv.optional) {
+            console.warn(`Optional CSV empty: ${csv.path}`);
+            continue;
+          }
+          state.warehouseCSVError = "数据仓库内容为空";
+          return false;
+        }
+        const header = parseCSVLine(lines[0]);
+        const rows = lines.slice(1).map(parseCSVLine);
+
+        // Recompute isoSet candidates per-file using canonical maps
+        const isoSet = new Set(globalIsoSet);
+        countries.features.forEach((feature) => {
+          const props = feature.properties || {};
+          const candidates = [props.ISO_A2, props.WB_A2, props.ADM0_A3, props.ADM0_A3_UN, props.GU_A3, props.WB_A3, props.ISO_A3];
+          for (const c of candidates) {
+            if (!c) continue;
+            const s = String(c).trim();
+            if (!s || s === '-99') continue;
+            if (s.length === 2) {
+              isoSet.add(s.toUpperCase());
+            } else if (s.length === 3) {
+              const up = s.toUpperCase();
+              if (globalIso3To2[up]) {
+                isoSet.add(globalIso3To2[up]);
+              }
+            }
+          }
+        });
+
+        // detect iso and name columns heuristically
+        let isoCol = -1;
+        for (let i = 0; i < header.length; i += 1) {
+          let hits = 0;
+          for (let r = 0; r < Math.min(rows.length, 50); r += 1) {
+            const value = (rows[r][i] || "").trim().toUpperCase();
+            if (!value) continue;
+            if (value.length === 2) {
+              if (iso2Set.has(value)) hits += 1;
+            } else if (value.length === 3) {
+              if (globalIso3To2[value]) hits += 1;
+            }
+          }
+          if (hits >= 10) {
+            isoCol = i;
+            break;
+          }
+        }
+        if (isoCol < 0) isoCol = 1;
+
+        let nameCol = -1;
+        for (let i = 0; i < header.length; i += 1) {
+          if (i === isoCol) continue;
+          let hanHits = 0;
+          for (let r = 0; r < Math.min(rows.length, 50); r += 1) {
+            const value = rows[r][i] || "";
+            if (/[\u4e00-\u9fff]/.test(value)) hanHits += 1;
+          }
+          if (hanHits >= 10) {
+            nameCol = i;
+            break;
+          }
+        }
+        if (nameCol < 0) nameCol = 2;
+
+        // determine metric columns
+        const metricCols = [];
+        for (let i = 0; i < header.length; i += 1) {
+          if (i === isoCol || i === nameCol) continue;
+          if (i < 4) continue;
+          const name = header[i].trim();
+          if (!name) continue;
+          let unit = null;
+          const match = name.match(/[（(]([^（）()]{1,40})[）)]/);
+          if (match) {
+            unit = match[1].trim();
+            if (!unit || unit.length > 40) unit = null;
+          }
+          // create file-scoped unique key to avoid collisions across files
+          const key = `csv_${csv.name}_col_${i}`;
+          
+          // Convert "million USD" to raw USD value for consistent formatting
+          let scaleFactor = 1;
+          if (unit === "百万美元") {
+            unit = "现价美元"; // Use a standard unit, like the GDP one
+            scaleFactor = 1000000;
+          }
+
+          metricCols.push({ index: i, name, key, unit, file: csv.name, scaleFactor });
+        }
+        if (!metricCols.length) {
+          // nothing to add from this file
+          continue;
+        }
+
+        // ingest rows
+        rows.forEach((row) => {
+          const rawCode = (row[isoCol] || "").trim().toUpperCase();
+          if (!rawCode) return;
+          let iso = null;
+          
+          // Special handling for ADB data "PRC" -> "CN"
+          if (rawCode === "PRC") {
+            iso = "CN";
+          } else if (rawCode.length === 2) {
+            iso = rawCode;
+          } else if (rawCode.length === 3) {
+            iso = globalIso3To2[rawCode] || null;
+          }
+          if (!iso) {
+            try {
+              const nameZh = (row[nameCol] || "").trim();
+              if (nameZh && state.countryNamesZh) {
+                for (const k of Object.keys(state.countryNamesZh)) {
+                  if (state.countryNamesZh[k] === nameZh) {
+                    iso = k;
+                    break;
+                  }
+                }
+              }
+            } catch (e) {
+              // ignore
+            }
+          }
+          if (!iso) return;
+          if (!globalIsoSet.has(iso)) globalIsoSet.add(iso);
+          if (rawCode.length === 3 && iso) {
+            globalIso3To2[rawCode] = iso;
+          }
+          const obj = globalDataByISO[iso] || (globalDataByISO[iso] = {});
+          const nameZh = (row[nameCol] || "").trim();
+          if (nameZh) obj.__nameZh = nameZh;
+          metricCols.forEach((col) => {
+            let value = tryParseNumber(row[col.index]);
+            if (value != null) {
+              if (col.scaleFactor && col.scaleFactor !== 1) {
+                value = value * col.scaleFactor;
+              }
+              obj[col.key] = value;
+            }
+          });
+        });
+
+        // add metrics to global index avoiding duplicates
+        metricCols.forEach((col) => {
+          if (seenMetricKeys.has(col.key)) return;
+          seenMetricKeys.add(col.key);
+          globalMetrics.push({
+            key: col.key,
+            name: col.name,
+            nameZh: col.name,
+            unit: col.unit || null,
+            file: `csv:${col.file}#${col.key}`,
+            normalization: "linear",
+            description: `来自${col.file}`
+          });
+        });
+
+        console.log(`Loaded CSV: ${csv.name} metrics=${metricCols.length} rows=${rows.length}`);
+      } catch (e) {
+        console.warn(`Failed to load CSV ${csv.path}:`, e && e.message ? e.message : e);
+        if (!csv.optional) {
+          state.warehouseCSVError = e && e.message ? e.message : "数据仓库加载失败";
+          return false;
         }
       }
-    });
-
-    let isoCol = -1;
-    for (let i = 0; i < header.length; i += 1) {
-      let hits = 0;
-      for (let r = 0; r < Math.min(rows.length, 50); r += 1) {
-        const value = (rows[r][i] || "").trim().toUpperCase();
-        if (!value) continue;
-        if (value.length === 2) {
-          if (iso2Set.has(value)) hits += 1;
-        } else if (value.length === 3) {
-          if (iso3To2[value]) hits += 1;
-        }
-      }
-      if (hits >= 10) {
-        isoCol = i;
-        break;
-      }
-    }
-    if (isoCol < 0) isoCol = 1;
-
-    // Debug: report which column was chosen for ISO codes
-    console.log("CSV isoCol detected:", isoCol, "header[isoCol]=", header[isoCol]);
-
-    let nameCol = -1;
-    for (let i = 0; i < header.length; i += 1) {
-      if (i === isoCol) continue;
-      let hanHits = 0;
-      for (let r = 0; r < Math.min(rows.length, 50); r += 1) {
-        const value = rows[r][i] || "";
-        if (/[\u4e00-\u9fff]/.test(value)) hanHits += 1;
-      }
-      if (hanHits >= 10) {
-        nameCol = i;
-        break;
-      }
-    }
-    if (nameCol < 0) nameCol = 2;
-    if (header.length <= isoCol) {
-      state.warehouseCSVError = "数据仓库缺少 ISO 列";
-      return false;
     }
 
-    const metricCols = [];
-    for (let i = 0; i < header.length; i += 1) {
-      if (i === isoCol || i === nameCol) continue;
-      if (i < 4) continue;
-      const name = header[i].trim();
-      if (!name) continue;
-      let unit = null;
-      const match = name.match(/[（(]([^（）()]{1,40})[）)]/);
-      if (match) {
-        unit = match[1].trim();
-        if (!unit || unit.length > 40) unit = null;
-      }
-      const key = `col_${i}`;
-      metricCols.push({ index: i, name, key, unit });
-    }
-    if (!metricCols.length) {
+    if (!globalMetrics.length) {
       state.warehouseCSVError = "数据仓库缺少可用指标";
       return false;
     }
 
-    const dataByISO = {};
-    rows.forEach((row) => {
-      const rawCode = (row[isoCol] || "").trim().toUpperCase();
-      if (!rawCode) return;
-      let iso = null;
-      if (rawCode.length === 2) {
-        iso = rawCode;
-      } else if (rawCode.length === 3) {
-        iso = iso3To2[rawCode] || null;
-      }
-      // If we couldn't map by code, try matching the CSV name (Chinese) against countryNamesZh
-      if (!iso) {
-        try {
-          const nameZh = (row[nameCol] || "").trim();
-          if (nameZh && state.countryNamesZh) {
-            for (const k of Object.keys(state.countryNamesZh)) {
-              if (state.countryNamesZh[k] === nameZh) {
-                iso = k;
-                break;
-              }
-            }
-          }
-        } catch (e) {
-          // ignore
-        }
-      }
-      if (!iso) return;
-      // ensure isoSet includes iso discovered via fallback
-      if (!isoSet.has(iso)) isoSet.add(iso);
-      // persist iso3->iso2 mapping for CSV 3-letter codes we resolved
-      if (rawCode.length === 3 && iso) {
-        iso3To2[rawCode] = iso;
-      }
-      const obj = dataByISO[iso] || (dataByISO[iso] = {});
-      const nameZh = (row[nameCol] || "").trim();
-      if (nameZh) obj.__nameZh = nameZh;
-      metricCols.forEach((col) => {
-        const value = tryParseNumber(row[col.index]);
-        if (value != null) obj[col.key] = value;
-      });
-    });
-
-    const metricsIndex = metricCols.map((col) => ({
-      key: col.key,
-      name: col.name,
-      nameZh: col.name,
-      unit: col.unit || null,
-      file: `csv:各国数据2024年.csv#${col.key}`,
-      normalization: "linear",
-      description: "来自各国数据2024年.csv"
-    }));
-
     state.warehouseCSV = {
-      isoSet,
-      headers: header,
-      metrics: metricsIndex,
-      dataByISO,
-      iso3To2
+      isoSet: globalIsoSet,
+      headers: null,
+      metrics: globalMetrics,
+      dataByISO: globalDataByISO,
+      iso3To2: globalIso3To2
     };
     state.warehouseCSVLoadedAt = Date.now();
     state.warehouseCSVError = null;
-    console.log("CSV warehouse loaded: metrics =", metricsIndex.length);
-    // Debug shortcuts to inspect common mappings
+    console.log("CSV warehouse loaded: metrics =", globalMetrics.length);
     try {
-      console.log("iso3To2['FRA'] =>", iso3To2['FRA']);
-      console.log("dataByISO has 'FR' =>", !!dataByISO['FR']);
-      console.log('dataByISO sample keys =>', Object.keys(dataByISO).slice(0, 20));
+      console.log("iso3To2['FRA'] =>", globalIso3To2['FRA']);
+      console.log("dataByISO sample keys =>", Object.keys(globalDataByISO).slice(0, 20));
     } catch (e) {
       // ignore
     }
@@ -366,19 +418,26 @@ async function ensureWarehouseCSVLoaded({ force = false } = {}) {
 function getWarehouseMetricValue(feature, metricKey) {
   if (!state.warehouseCSV || !feature || !feature.properties) return null;
   const props = feature.properties || {};
-  const candidates = [props.ISO_A2, props.WB_A2, props.POSTAL, props.ADM0_A3, props.ADM0_A3_UN, props.GU_A3, props.ISO_A3];
+  // prefer authoritative iso fields; do NOT use POSTAL for per-feature resolution because it is unreliable
+  const candidates = [props.ISO_A2, props.WB_A2, props.ADM0_A3, props.ADM0_A3_UN, props.GU_A3, props.ISO_A3];
   let iso = null;
   for (const cand of candidates) {
     if (!cand) continue;
     const s = String(cand).trim().toUpperCase();
-    if (s.length === 2 && s !== "-99") {
-      iso = s;
-      break;
+    if (s === "" || s === "-99") continue;
+    if (s.length === 2) {
+      // only accept authoritative 2-letter codes that were detected in the CSV scanning phase
+      if (state.warehouseCSV.isoSet && state.warehouseCSV.isoSet.has(s)) {
+        iso = s;
+        break;
+      }
+      continue;
     }
     if (s.length === 3 && state.warehouseCSV.iso3To2 && state.warehouseCSV.iso3To2[s]) {
       iso = state.warehouseCSV.iso3To2[s];
       break;
     }
+    // if candidate is POSTAL but wasn't accepted above, skip it
   }
   if (!iso) return null;
   const row = state.warehouseCSV.dataByISO && state.warehouseCSV.dataByISO[iso];

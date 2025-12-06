@@ -1,0 +1,26 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "NAME": "Singapore",
+        "ADMIN": "Singapore",
+        "ISO_A3": "SGP",
+        "ISO_A2": "SG"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [103.6, 0.93],
+            [104.0, 0.93],
+            [104.0, 1.22],
+            [103.6, 1.22],
+            [103.6, 0.93]
+          ]
+        ]
+      }
+    }
+  ]
+}

@@ -1,18 +1,50 @@
 <!DOCTYPE html>
-<html>
+<html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <title>知元地球</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>知元地球 - 全球宏观经济与社会数据3D可视化平台</title>
+    <meta name="description" content="知元地球(Data Globe)是一个交互式3D地球数据可视化平台。提供全球各国的GDP、人口、进出口贸易、能源消耗等关键宏观经济与社会指标的实时查询与直观展示，帮助用户探索全球数据地理分布。" />
+    <meta name="keywords" content="数据可视化, 3D地球, 全球数据, 宏观经济, GDP, 进出口贸易, 人口统计, 地理信息系统, WebGL, Three.js" />
+    <meta name="author" content="知元地球 Team" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="知元地球 - 全球数据3D可视化" />
+    <meta property="og:description" content="探索全球各国的GDP、贸易、人口等关键数据，以3D地球形式直观呈现。" />
     <style>
       body {
         margin: 0;
+        overflow: hidden;
+        background-color: #f9f8f5;
       }
       canvas {
         display: block;
       }
+      .seo-content {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0,0,0,0);
+        border: 0;
+      }
     </style>
   </head>
   <body>
+    <!-- SEO Content: Hidden from visual users but visible to crawlers -->
+    <h1 class="seo-content">知元地球 - 全球数据可视化</h1>
+    <div class="seo-content">
+      <p>知元地球致力于提供直观的全球数据探索体验。通过3D地球模型，您可以查看包括但不限于以下指标：</p>
+      <ul>
+        <li>各国国内生产总值 (GDP) 及排名</li>
+        <li>全球进出口贸易数据（如石油、矿产、农产品等）</li>
+        <li>世界人口分布与增长趋势</li>
+        <li>各国能源结构与消耗</li>
+      </ul>
+      <p>数据来源包括世界银行、ADB等权威机构，覆盖全球主要国家和地区。</p>
+    </div>
+
     <div id="searchPanel" style="position:fixed;bottom:16px;left:50%;transform:translateX(-50%);display:flex;gap:8px;align-items:center;font-family:system-ui,Arial,sans-serif;background:#ffffffee;padding:10px 16px;border:1px solid #d0d6db;border-radius:10px;box-shadow:0 3px 10px rgba(0,0,0,0.10);backdrop-filter:blur(6px);">
       <div style="position:relative;">
         <input id="metricInput" type="text" placeholder="搜索指标，如 石油 / 贸易 / 城镇化…" style="width:320px;padding:8px 10px;border:1px solid #c3c9ce;border-radius:6px;font-size:14px;" autocomplete="off" />

@@ -75,7 +75,11 @@ export function updateInfoPanel(feature) {
   const meta = state.metricMeta || null;
   const unitRaw = meta && meta.unit ? meta.unit : "value";
   const unit = UNIT_ZH[unitRaw] || unitRaw;
-  const label = meta && (meta.label || meta.nameZh || meta.name) ? (meta.label || meta.nameZh || meta.name) : "数据";
+  let label = meta && (meta.label || meta.nameZh || meta.name) ? (meta.label || meta.nameZh || meta.name) : "数据";
+  
+  // As requested, remove the unit from the label string, e.g. "国内生产总值 (现价美元)" -> "国内生产总值"
+  label = label.replace(/\s*[(（][^)]*[)）]\s*/g, "").trim();
+
   if (!state.metricLoaded) {
     titleEl.textContent = "国家名称";
     contentEl.textContent = "点击一个国家，仅查看国家名称";
@@ -107,10 +111,31 @@ export function updateInfoPanel(feature) {
     const displayValue = formatMetricValue(value, unit);
     let finalUnit = unit;
     if (finalUnit === "value") finalUnit = null;
-    if (finalUnit && label && label.indexOf(finalUnit) !== -1) finalUnit = null;
+    
+    // If the label already contains the unit (e.g. "采矿和采石出口（亿美元）"), 
+    // we might want to suppress the suffix unit to avoid redundancy, 
+    // BUT the user specifically asked for the unit to be correct in the suffix too.
+    // The issue is that `label` might have been updated to "亿美元" but `unit` variable here 
+    // is derived from `UNIT_ZH[unitRaw] || unitRaw` at the top of the function.
+    // If `unitRaw` was updated in state.metricMeta, `unit` should be correct.
+    // However, let's ensure we are using the exact unit from meta if available.
+    
+    if (meta && meta.unit && meta.unit !== "value") {
+        finalUnit = meta.unit;
+    }
+
+    // Check if label already contains the unit text to potentially avoid duplication,
+    // but for now, let's trust the user wants to see the unit if it's not redundant or if it clarifies.
+    // The user's screenshot shows "采矿和采石出口（亿美元）：69.161 美元", where "美元" is wrong.
+    // It should be "亿美元".
+    
     const percentSuffix = (finalUnit && (finalUnit.includes("%") || finalUnit.includes("百分比"))) ? "%" : "";
-    const suppressUnit = (finalUnit && (finalUnit.includes("美元") || finalUnit.toLowerCase().includes("usd"))) && /美元$/.test(displayValue);
-    contentEl.textContent = label + ": " + displayValue + (displayValue !== "暂无数据" && !suppressUnit ? ((finalUnit ? " " + finalUnit : "") + percentSuffix) : "");
+    
+    // Special handling: if unit is currency, don't suppress it just because label has it, 
+    // unless we are sure. But here the problem is the WRONG unit is being shown.
+    // The `unit` variable was derived at the top of `updateInfoPanel`.
+    
+    contentEl.textContent = label + " : " + displayValue + (displayValue !== "暂无数据" ? (" " + (finalUnit || "")) : "");
   }
   if (sourceEl && state.metricMeta && state.currentMetric !== "country_names") {
     const srcPrimary = state.metricMeta.source && state.metricMeta.source.length ? state.metricMeta.source[0] : "";
@@ -122,7 +147,8 @@ function deriveCountryName(feature) {
   if (!feature || !feature.properties) return "—";
   const props = feature.properties;
   // Try multiple properties to find a reliable ISO2 code or equivalent
-  const isoCandidates = [props.ISO_A2, props.ISO_A2_EH, props.WB_A2, props.POSTAL, props.ADM0_A3, props.GU_A3, props.WB_A3, props.ISO_A3].filter(Boolean);
+  // Prefer explicit ISO fields first; treat `POSTAL` as lower-priority because some data sources use it inconsistently
+  const isoCandidates = [props.ISO_A2, props.ISO_A2_EH, props.WB_A2, props.ADM0_A3, props.GU_A3, props.WB_A3, props.ISO_A3].filter(Boolean);
   // Prefer 2-letter codes (ISO A2 / WB_A2 / POSTAL), but also map 3-letter codes via warehouse iso3To2
   const warehouse = state.warehouseCSV || null;
   const iso3map = warehouse && warehouse.iso3To2 ? warehouse.iso3To2 : null;
@@ -195,72 +221,24 @@ function formatMetricValue(value, unit) {
   if (value == null) return "暂无数据";
   if (state.currentMetric === "country_names") return "";
 
-  let unitLower = (unit || "").toLowerCase();
   const numericValue = Number(value);
-
-  // If unit is not provided (often 'value'), try to infer USD for GDP-like metrics
-  let forceUSD = false;
-  try {
-    if ((!unitLower || unitLower === "value") && state.metricMeta) {
-      const nameZh = (state.metricMeta.nameZh || "").toLowerCase();
-      const nameEn = (state.metricMeta.name || "").toLowerCase();
-      const key = (state.currentMetric || "").toLowerCase();
-      if (nameZh.includes("生产总值") || nameZh.includes("国内生产总值") || nameEn.includes("gdp") || key.includes("gdp")) {
-        forceUSD = true;
-        unitLower = "美元";
-      }
-    }
-  } catch (e) {
-    // non-fatal
-  }
-
-  if (state.currentMetric === "population_2024") {
-    const absVal = Math.abs(numericValue);
-    if (absVal >= 1e8) return (numericValue / 1e8).toFixed(1).replace(/\.0$/, "") + "亿";
-    if (absVal >= 1e7) return (numericValue / 1e7).toFixed(1).replace(/\.0$/, "") + "千万";
-    if (absVal >= 1e6) return (numericValue / 1e6).toFixed(1).replace(/\.0$/, "") + "百万";
-    if (absVal >= 1e4) return (numericValue / 1e4).toFixed(1).replace(/\.0$/, "") + "万";
-    return formatNumberLocalized(numericValue);
-  }
-
-  if (unitLower.includes("%") || unitLower.includes("百分比") || unitLower.includes("percent")) {
-    if (Number.isFinite(numericValue)) {
-      return numericValue.toFixed(Math.abs(numericValue) < 1 ? 3 : 2).replace(/\.0+$/, ".0");
-    }
+  if (!Number.isFinite(numericValue)) {
     return formatNumberLocalized(value);
   }
 
-  if (unitLower.includes("美元") || unitLower.includes("usd") || unitLower.includes("us$") || unitLower.includes("dollar")) {
-    if (!Number.isFinite(numericValue)) return formatNumberLocalized(value);
-    const abs = Math.abs(numericValue);
-    if (abs >= 1e12) return (numericValue / 1e12).toFixed(2).replace(/\.00$/, "") + " 万亿美元";
-    if (abs >= 1e8) return (numericValue / 1e8).toFixed(2).replace(/\.00$/, "") + " 亿美元";
-    if (abs >= 1e6) return (numericValue / 1e6).toFixed(2).replace(/\.00$/, "") + " 百万美元";
-    if (abs >= 1e3) return (numericValue / 1e3).toFixed(2).replace(/\.00$/, "") + " 千美元";
-    return formatNumberLocalized(numericValue) + " 美元";
+  let unitLower = (unit || "").toLowerCase();
+
+  if (unitLower.includes("%") || unitLower.includes("百分比") || unitLower.includes("percent")) {
+    return numericValue.toFixed(Math.abs(numericValue) < 1 ? 3 : 2).replace(/\.0+$/, ".0");
   }
 
-  const unitText = unitLower;
-  const isKm2 = unitText.includes("平方公里") || unitText.includes("平方千米") || unitText.includes("km²") || unitText.includes("km2");
-  const isKm = !isKm2 && (unitText.includes("公里") || unitText.includes("千米") || unitText.includes("km"));
-  const isMeter = !isKm2 && !isKm && (unitText.includes("米") || unitText.includes("m"));
-
-  if (Number.isFinite(numericValue) && (isKm2 || isKm || isMeter)) {
-    if (isKm2) {
-      if (Math.abs(numericValue) >= 1e6) return (numericValue / 1e6).toFixed(2).replace(/\.00$/, "") + " 百万平方公里";
-      if (Math.abs(numericValue) >= 1e4) return (numericValue / 1e4).toFixed(2).replace(/\.00$/, "") + " 万平方公里";
-      return formatNumberLocalized(numericValue);
-    }
-    if (isKm) {
-      if (Math.abs(numericValue) >= 1e6) return (numericValue / 1e6).toFixed(2).replace(/\.00$/, "") + " 百万公里";
-      if (Math.abs(numericValue) >= 1e4) return (numericValue / 1e4).toFixed(2).replace(/\.00$/, "") + " 万公里";
-      return formatNumberLocalized(numericValue);
-    }
-    if (isMeter) {
-      if (Math.abs(numericValue) >= 1e6) return (numericValue / 1e6).toFixed(2).replace(/\.00$/, "") + " 百万米";
-      if (Math.abs(numericValue) >= 1e4) return (numericValue / 1e4).toFixed(2).replace(/\.00$/, "") + " 万米";
-      return formatNumberLocalized(numericValue);
-    }
+  if (unitLower.includes("美元") || unitLower.includes("usd") || unitLower.includes("us$") || unitLower.includes("dollar") || unitLower.includes("亿美元")) {
+    const abs = Math.abs(numericValue);
+    if (abs >= 1e12) return (numericValue / 1e12).toFixed(2).replace(/\.00$/, "") + " 万亿";
+    if (abs >= 1e8) return (numericValue / 1e8).toFixed(2).replace(/\.00$/, "") + " 亿";
+    if (abs >= 1e4) return (numericValue / 1e4).toFixed(2).replace(/\.00$/, "") + " 万";
+    if (abs >= 1e3) return (numericValue / 1e3).toFixed(2).replace(/\.00$/, "") + " 千";
+    return formatNumberLocalized(numericValue);
   }
 
   return formatNumberLocalized(value);
